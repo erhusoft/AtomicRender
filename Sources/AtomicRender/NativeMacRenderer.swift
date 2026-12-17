@@ -24,12 +24,18 @@ import ImageIO
 
     private enum Scope { case state, layer, blur }
 
-    /// A blur being drawn: the context to return to, and where the result goes in its device pixels.
+    /// What an offscreen group does to its pixels before they are drawn back.
+    private enum Filter {
+        case blur(radius: Double)
+        case colorMatrix(RenderColorMatrix)
+    }
+
+    /// A group being drawn apart: the context to return to, and where the result goes in its device pixels.
     private struct BlurFrame {
         let parent: CGContext
         let offscreen: CGContext
         let device: CGRect
-        let radius: Double
+        let filter: Filter
     }
 
     public func render(_ list: RenderDisplayList, in target: CGContext) throws {
@@ -39,10 +45,10 @@ import ImageIO
             switch command {
             case .save: validation.append(.state)
             case .beginLayer: validation.append(.layer)
-            case .beginBlur: validation.append(.blur)
+            case .beginBlur, .beginColorMatrix: validation.append(.blur)
             case .restore: guard validation.popLast() == .state else { throw RenderError.unbalancedState }
             case .endLayer: guard validation.popLast() == .layer else { throw RenderError.unbalancedState }
-            case .endBlur: guard validation.popLast() == .blur else { throw RenderError.unbalancedState }
+            case .endBlur, .endColorMatrix: guard validation.popLast() == .blur else { throw RenderError.unbalancedState }
             default: break
             }
         }
@@ -131,7 +137,12 @@ import ImageIO
                 blurs.append(frame)
                 scopes.append((.blur, context))
                 context = frame.offscreen
-            case .endBlur:
+            case let .beginColorMatrix(matrix, bounds):
+                let frame = try beginOffscreen(.colorMatrix(matrix), spread: 0, bounds: bounds, in: context)
+                blurs.append(frame)
+                scopes.append((.blur, context))
+                context = frame.offscreen
+            case .endBlur, .endColorMatrix:
                 let frame = blurs.removeLast()
                 scopes.removeLast()
                 context = frame.parent
@@ -146,7 +157,13 @@ import ImageIO
     private func beginBlur(radius: Double, bounds: RenderRect, in context: CGContext) throws -> BlurFrame {
         let ctm = context.ctm
         let pixels = max(0, radius) * max(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d))
-        let spread = ceil(pixels * 3)
+        return try beginOffscreen(.blur(radius: pixels), spread: ceil(pixels * 3), bounds: bounds, in: context)
+    }
+
+    /// Opens an offscreen bitmap that covers `bounds` grown by `spread` device pixels, with the transform of `context`.
+    private func beginOffscreen(_ filter: Filter, spread: Double, bounds: RenderRect,
+                                in context: CGContext) throws -> BlurFrame {
+        let ctm = context.ctm
         var device = bounds.cgRect.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
         // A clipped context never shows more than its clip, so the bitmap need not be larger.
         let visible = context.boundingBoxOfClipPath.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
@@ -160,20 +177,32 @@ import ImageIO
         }
         offscreen.translateBy(x: -device.minX, y: -device.minY)
         offscreen.concatenate(ctm)
-        return BlurFrame(parent: context, offscreen: offscreen, device: device, radius: pixels)
+        return BlurFrame(parent: context, offscreen: offscreen, device: device, filter: filter)
     }
 
     /// Blurs what the frame's bitmap holds and draws it in the parent, in the same device pixels.
     private func endBlur(_ frame: BlurFrame) {
         guard let drawn = frame.offscreen.makeImage() else { return }
         var result = drawn
-        if frame.radius > 0 {
-            let input = CIImage(cgImage: drawn)
-            let filter = CIFilter(name: "CIGaussianBlur", parameters: [
-                kCIInputImageKey: input, kCIInputRadiusKey: frame.radius,
+        let input = CIImage(cgImage: drawn)
+        let filter: CIFilter?
+        switch frame.filter {
+        case let .blur(radius):
+            filter = radius > 0 ? CIFilter(name: "CIGaussianBlur", parameters: [
+                kCIInputImageKey: input, kCIInputRadiusKey: radius,
+            ]) : nil
+        case let .colorMatrix(matrix):
+            let vector = { (row: [Double]) in CIVector(x: row[0], y: row[1], z: row[2], w: row[3]) }
+            filter = CIFilter(name: "CIColorMatrix", parameters: [
+                kCIInputImageKey: input,
+                "inputRVector": vector(matrix.r), "inputGVector": vector(matrix.g),
+                "inputBVector": vector(matrix.b), "inputAVector": vector(matrix.a),
+                "inputBiasVector": CIVector(x: matrix.r[4], y: matrix.g[4], z: matrix.b[4], w: matrix.a[4]),
             ])
-            if let output = filter?.outputImage?.cropped(to: input.extent),
-               let blurred = CIContext(options: [.useSoftwareRenderer: false])
+        }
+        if let filter {
+            if let output = filter.outputImage?.cropped(to: input.extent),
+               let blurred = context(for: frame.filter)
                 .createCGImage(output, from: input.extent) {
                 result = blurred
             }
@@ -183,6 +212,17 @@ import ImageIO
         parent.concatenate(parent.ctm.inverted())
         parent.draw(result, in: frame.device)
         parent.restoreGState()
+    }
+
+    private static let blurContext = CIContext(options: [.useSoftwareRenderer: false])
+    /// Color matrices act on the sRGB values themselves, not on linear light.
+    private static let sRGBContext = CIContext(options: [
+        .useSoftwareRenderer: false, .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
+    ])
+
+    private func context(for filter: Filter) -> CIContext {
+        if case .colorMatrix = filter { return Self.sRGBContext }
+        return Self.blurContext
     }
 
     /// Creates a transparent sRGB bitmap. Its logical size stays fixed when scale changes.

@@ -103,6 +103,28 @@ public enum RenderCommand: Equatable, Sendable {
     /// it covers before blurring, in the current coordinates; the blur may spread up to three radii beyond it.
     case beginBlur(radius: Double, bounds: RenderRect)
     case endBlur
+    /// What follows, up to the matching endColorMatrix, is drawn apart and recolored with this matrix. `bounds` is the
+    /// region it covers, in the current coordinates.
+    case beginColorMatrix(RenderColorMatrix, bounds: RenderRect)
+    case endColorMatrix
+}
+
+/// A 4×5 matrix that maps each straight (not premultiplied) color to a new one: every output component is the dot
+/// product of its row with (red, green, blue, alpha, 1). Components are in 0...1.
+public struct RenderColorMatrix: Equatable, Sendable {
+    public var r: [Double]
+    public var g: [Double]
+    public var b: [Double]
+    public var a: [Double]
+
+    /// Rows of five numbers each: four coefficients and a bias.
+    public init(r: [Double], g: [Double], b: [Double], a: [Double]) {
+        precondition([r, g, b, a].allSatisfy { $0.count == 5 }, "Each row has five numbers")
+        self.r = r; self.g = g; self.b = b; self.a = a
+    }
+
+    public static let identity = RenderColorMatrix(
+        r: [1, 0, 0, 0, 0], g: [0, 1, 0, 0, 0], b: [0, 0, 1, 0, 0], a: [0, 0, 0, 1, 0])
 }
 
 public struct RenderDisplayList: Equatable, Sendable {
