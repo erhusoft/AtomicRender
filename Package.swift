@@ -3,7 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "AtomicRender",
-    platforms: [.macOS(.v13)],
+    platforms: [.macOS(.v15)],
     products: [.library(name: "AtomicRender", targets: ["AtomicRender"])],
     targets: [
         .target(name: "AtomicRender"),
