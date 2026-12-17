@@ -99,6 +99,10 @@ public enum RenderCommand: Equatable, Sendable {
     /// Opacity and shadow apply to the group as a whole. Must be closed by endLayer.
     case beginLayer(opacity: Double = 1, shadow: RenderShadow? = nil)
     case endLayer
+    /// What follows, up to the matching endBlur, is drawn apart and blurred with this radius. `bounds` is the region
+    /// it covers before blurring, in the current coordinates; the blur may spread up to three radii beyond it.
+    case beginBlur(radius: Double, bounds: RenderRect)
+    case endBlur
 }
 
 public struct RenderDisplayList: Equatable, Sendable {

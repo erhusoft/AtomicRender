@@ -2,6 +2,7 @@
 import AppKit
 import CoreGraphics
 import CoreText
+import CoreImage
 import ImageIO
 
 /// Executes top-left, y-down drawing commands into a caller-owned native CGContext.
@@ -21,33 +22,47 @@ import ImageIO
         self.shadowOffsetYSign = shadowOffsetYSign
     }
 
-    private enum Scope { case state, layer }
+    private enum Scope { case state, layer, blur }
 
-    public func render(_ list: RenderDisplayList, in context: CGContext) throws {
+    /// A blur being drawn: the context to return to, and where the result goes in its device pixels.
+    private struct BlurFrame {
+        let parent: CGContext
+        let offscreen: CGContext
+        let device: CGRect
+        let radius: Double
+    }
+
+    public func render(_ list: RenderDisplayList, in target: CGContext) throws {
         // Reject crossed/unclosed scopes before touching the destination.
         var validation: [Scope] = []
         for command in list.commands {
             switch command {
             case .save: validation.append(.state)
             case .beginLayer: validation.append(.layer)
+            case .beginBlur: validation.append(.blur)
             case .restore: guard validation.popLast() == .state else { throw RenderError.unbalancedState }
             case .endLayer: guard validation.popLast() == .layer else { throw RenderError.unbalancedState }
+            case .endBlur: guard validation.popLast() == .blur else { throw RenderError.unbalancedState }
             default: break
             }
         }
         guard validation.isEmpty else { throw RenderError.unbalancedState }
 
-        context.saveGState()
-        let textMatrix = context.textMatrix, textPosition = context.textPosition
-        var scopes: [Scope] = []
+        // Drawing goes to `context`, which is an offscreen bitmap while a blur is open.
+        var context = target
+        target.saveGState()
+        let textMatrix = target.textMatrix, textPosition = target.textPosition
+        var scopes: [(scope: Scope, context: CGContext)] = []
+        var blurs: [BlurFrame] = []
         defer {
-            for scope in scopes.reversed() {
-                if scope == .layer { context.endTransparencyLayer() }
-                context.restoreGState()
+            // An error may leave scopes open; those of offscreen contexts are simply dropped with them.
+            for (scope, owner) in scopes.reversed() where owner === target && scope != .blur {
+                if scope == .layer { target.endTransparencyLayer() }
+                target.restoreGState()
             }
-            context.restoreGState()
-            context.textMatrix = textMatrix
-            context.textPosition = textPosition
+            target.restoreGState()
+            target.textMatrix = textMatrix
+            target.textPosition = textPosition
         }
         // A missing image leaves its place empty; it is reported once the rest of the frame has been drawn.
         var missingImage = false
@@ -91,7 +106,7 @@ import ImageIO
                     context.fill(destination)
                 } else { context.draw(native, in: destination) }
                 context.restoreGState()
-            case .save: context.saveGState(); scopes.append(.state)
+            case .save: context.saveGState(); scopes.append((.state, context))
             case .restore: context.restoreGState(); scopes.removeLast()
             case let .transform(t):
                 context.concatenate(CGAffineTransform(a: t.a, b: t.b, c: t.c, d: t.d, tx: t.tx, ty: t.ty))
@@ -108,12 +123,66 @@ import ImageIO
                                       blur: shadow.blur * abs(ctm.a), color: shadow.color.cgColor)
                 }
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
-                scopes.append(.layer)
+                scopes.append((.layer, context))
             case .endLayer:
                 context.endTransparencyLayer(); context.restoreGState(); scopes.removeLast()
+            case let .beginBlur(radius, bounds):
+                let frame = try beginBlur(radius: radius, bounds: bounds, in: context)
+                blurs.append(frame)
+                scopes.append((.blur, context))
+                context = frame.offscreen
+            case .endBlur:
+                let frame = blurs.removeLast()
+                scopes.removeLast()
+                context = frame.parent
+                endBlur(frame)
             }
         }
         if missingImage { throw RenderError.imageUnavailable }
+    }
+
+    /// Opens an offscreen bitmap that covers `bounds` and the spread of the blur, in the device pixels of `context`, with
+    /// the same transform and clip-free state.
+    private func beginBlur(radius: Double, bounds: RenderRect, in context: CGContext) throws -> BlurFrame {
+        let ctm = context.ctm
+        let pixels = max(0, radius) * max(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d))
+        let spread = ceil(pixels * 3)
+        var device = bounds.cgRect.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
+        // A clipped context never shows more than its clip, so the bitmap need not be larger.
+        let visible = context.boundingBoxOfClipPath.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
+        device = device.intersection(visible)
+        if device.isNull || device.isEmpty { device = CGRect(x: 0, y: 0, width: 1, height: 1) }
+        guard device.width <= 32768, device.height <= 32768,
+              let offscreen = CGContext(data: nil, width: Int(device.width), height: Int(device.height),
+                                        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw RenderError.bitmapCreationFailed
+        }
+        offscreen.translateBy(x: -device.minX, y: -device.minY)
+        offscreen.concatenate(ctm)
+        return BlurFrame(parent: context, offscreen: offscreen, device: device, radius: pixels)
+    }
+
+    /// Blurs what the frame's bitmap holds and draws it in the parent, in the same device pixels.
+    private func endBlur(_ frame: BlurFrame) {
+        guard let drawn = frame.offscreen.makeImage() else { return }
+        var result = drawn
+        if frame.radius > 0 {
+            let input = CIImage(cgImage: drawn)
+            let filter = CIFilter(name: "CIGaussianBlur", parameters: [
+                kCIInputImageKey: input, kCIInputRadiusKey: frame.radius,
+            ])
+            if let output = filter?.outputImage?.cropped(to: input.extent),
+               let blurred = CIContext(options: [.useSoftwareRenderer: false])
+                .createCGImage(output, from: input.extent) {
+                result = blurred
+            }
+        }
+        let parent = frame.parent
+        parent.saveGState()
+        parent.concatenate(parent.ctm.inverted())
+        parent.draw(result, in: frame.device)
+        parent.restoreGState()
     }
 
     /// Creates a transparent sRGB bitmap. Its logical size stays fixed when scale changes.
