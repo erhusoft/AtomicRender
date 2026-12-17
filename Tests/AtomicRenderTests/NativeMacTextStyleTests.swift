@@ -21,6 +21,42 @@ private func inkedRows(_ image: CGImage) throws -> [Int] {
                            width: width, height: height)
     }
 
+    @Test func aTextThatFitsKeepsItsSize() {
+        var text = RenderText("corto", fontSize: 20); text.lineLimit = 1; text.minimumScaleFactor = 0.5
+        let fit = NativeMacRenderer.fit(of: text, width: 300)
+        #expect(fit.fontSize == 20 && fit.kerning == 0 && !fit.isTruncated)
+    }
+
+    @Test func aMinimumScaleFactorShrinksTheTextUntilItFits() {
+        let string = "un texto bastante largo para el espacio"
+        var text = RenderText(string, fontSize: 20); text.lineLimit = 1
+        let full = NativeMacRenderer.size(of: text, width: nil).width
+        let width = (full * 0.7).rounded()
+        #expect(NativeMacRenderer.fit(of: text, width: width).isTruncated)
+        text.minimumScaleFactor = 0.5
+        let fit = NativeMacRenderer.fit(of: text, width: width)
+        #expect(!fit.isTruncated)
+        #expect(fit.fontSize < 20 && fit.fontSize >= 10)
+        #expect(NativeMacRenderer.size(of: text, width: width).width <= width)
+    }
+
+    @Test func theTextShrinksNoFurtherThanTheFactorAndThenTruncates() {
+        var text = RenderText(String(repeating: "palabra ", count: 20), fontSize: 20)
+        text.lineLimit = 1; text.minimumScaleFactor = 0.8
+        let fit = NativeMacRenderer.fit(of: text, width: 100)
+        #expect(fit.fontSize == 16 && fit.isTruncated)
+    }
+
+    @Test func tighteningMakesASlightlyWideTextFitWithoutShrinking() {
+        var text = RenderText("ajustado al borde", fontSize: 16); text.lineLimit = 1
+        let full = NativeMacRenderer.size(of: text, width: nil).width
+        let width = (full * 0.98).rounded(.down)
+        #expect(NativeMacRenderer.fit(of: text, width: width).isTruncated)
+        text.allowsTightening = true
+        let fit = NativeMacRenderer.fit(of: text, width: width)
+        #expect(!fit.isTruncated && fit.fontSize == 16 && fit.kerning < 0)
+    }
+
     @Test func kerningWidensAndWeightThickensTheMeasuredText() {
         let plain = NativeMacRenderer.size(of: RenderText("hola mundo", fontSize: 14), width: nil)
         var kerned = RenderText("hola mundo", fontSize: 14); kerned.kerning = 2

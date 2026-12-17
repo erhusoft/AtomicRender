@@ -7,7 +7,7 @@ import CoreText
 struct RenderTextLayout {
     let text: RenderText
     let font: NSFont
-    private let setter: CTFramesetter
+    let setter: CTFramesetter
     private let attributes: [NSAttributedString.Key: Any]
 
     init(_ text: RenderText, color: CGColor? = nil) {
@@ -157,10 +157,70 @@ struct RenderTextLayout {
     }
 }
 
+/// How a text is set to fit a width: the size of its letters, the space taken away between them, and whether it still
+/// had to be truncated.
+public struct RenderTextFit: Equatable, Sendable {
+    public var fontSize: Double
+    public var kerning: Double
+    public var isTruncated: Bool
+}
+
+extension RenderTextLayout {
+    /// Whether the text broken at `width` passes it: more lines than its limit, or a line wider than the width.
+    func overflows(width: Double) -> Bool {
+        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: 1_000_000), transform: nil)
+        let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), path, nil)
+        let all = CTFrameGetLines(frame) as! [CTLine]
+        if let limit = text.lineLimit, all.count > max(1, limit) { return true }
+        return all.contains { CTLineGetTypographicBounds($0, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth($0) > width + 0.5 }
+    }
+
+    /// The layout of `text` set to fit `width`: closer characters first, when tightening is allowed, then smaller ones,
+    /// down to the minimum scale factor. With no width the text is set as it is.
+    static func fitted(_ text: RenderText, width: Double?, color: CGColor? = nil) -> (RenderTextLayout, RenderTextFit) {
+        let plain = RenderTextLayout(text, color: color)
+        guard let width, text.minimumScaleFactor < 1 || text.allowsTightening, plain.overflows(width: width) else {
+            let truncated = width.map { plain.overflows(width: $0) } ?? false
+            return (plain, RenderTextFit(fontSize: text.fontSize, kerning: text.kerning, isTruncated: truncated))
+        }
+        var trial = text
+        if text.allowsTightening {
+            // Up to about a twentieth of the letter size, in small steps.
+            let most = text.fontSize * 0.05
+            var taken = 0.0
+            while taken < most {
+                taken = min(most, taken + text.fontSize * 0.005)
+                trial.kerning = text.kerning - taken
+                let layout = RenderTextLayout(trial, color: color)
+                if !layout.overflows(width: width) {
+                    return (layout, RenderTextFit(fontSize: trial.fontSize, kerning: trial.kerning, isTruncated: false))
+                }
+            }
+        }
+        let smallest = text.fontSize * max(0.01, min(1, text.minimumScaleFactor))
+        var size = text.fontSize
+        var layout = RenderTextLayout(trial, color: color)
+        while size > smallest {
+            size = max(smallest, size - 0.5)
+            trial.fontSize = size
+            layout = RenderTextLayout(trial, color: color)
+            if !layout.overflows(width: width) {
+                return (layout, RenderTextFit(fontSize: size, kerning: trial.kerning, isTruncated: false))
+            }
+        }
+        return (layout, RenderTextFit(fontSize: trial.fontSize, kerning: trial.kerning, isTruncated: true))
+    }
+}
+
 extension NativeMacRenderer {
     /// The size `text` takes when broken at `width`, or on one line when `width` is nil, as it is drawn.
     nonisolated public static func size(of text: RenderText, width: Double?) -> CGSize {
-        RenderTextLayout(text).size(width: width)
+        RenderTextLayout.fitted(text, width: width).0.size(width: width)
+    }
+
+    /// How `text` is set to fit `width`, with its minimum scale factor and tightening.
+    nonisolated public static func fit(of text: RenderText, width: Double) -> RenderTextFit {
+        RenderTextLayout.fitted(text, width: width).1
     }
 }
 #endif

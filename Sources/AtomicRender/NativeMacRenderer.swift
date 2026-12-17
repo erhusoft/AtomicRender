@@ -276,11 +276,14 @@ import ImageIO
     private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return }
         let color = textColorResolver(text.color).cgColor
-        let layout = RenderTextLayout(text, color: color)
+        var layout = RenderTextLayout(text, color: color)
         // Layout may have measured with rounding of its own. A rectangle of one line therefore never wraps, unless a
-        // limit of one line asks for an ellipsis instead.
+        // limit of one line asks for an ellipsis instead, or the text is to shrink to fit.
+        let fits = text.minimumScaleFactor < 1 || text.allowsTightening
         var width = rect.width
-        if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
+        if fits {
+            layout = RenderTextLayout.fitted(text, width: width, color: color).0
+        } else if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
             width = max(width, ceil(layout.naturalWidth))
         }
         context.saveGState()

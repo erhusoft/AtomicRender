@@ -66,6 +66,10 @@ public struct RenderText: Equatable, Sendable {
     public var truncation: Truncation = .tail
     /// Digits all take the same width.
     public var monospacedDigit = false
+    /// How small the text may become, as a fraction of `fontSize`, to fit its width before it is truncated.
+    public var minimumScaleFactor: Double = 1
+    /// Whether the characters may come a little closer to fit before the text shrinks or is truncated.
+    public var allowsTightening = false
 
     /// Text wraps at the width of the destination rectangle. A rectangle less than 1.5 times the font size tall holds
     /// a single line, which does not wrap. Text is not clipped.
