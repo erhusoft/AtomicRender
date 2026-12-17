@@ -275,37 +275,19 @@ import ImageIO
 
     private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return }
-        var font = text.fontName.flatMap { NSFont(name: $0, size: text.fontSize) }
-            ?? NSFont.systemFont(ofSize: text.fontSize)
-        if text.isBold { font = NSFontManager.shared.convert(font, toHaveTrait: .boldFontMask) }
-        if text.isItalic { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
-        // The font itself: the system font cannot be asked for by name.
-        let ctFont = font as CTFont
-        var alignment: CTTextAlignment = text.alignment == .center ? .center : text.alignment == .trailing ? .right : .left
-        let paragraph = withUnsafePointer(to: &alignment) {
-            var setting = CTParagraphStyleSetting(spec: .alignment, valueSize: MemoryLayout<CTTextAlignment>.size, value: $0)
-            return CTParagraphStyleCreate(&setting, 1)
-        }
-        let attributes: [NSAttributedString.Key: Any] = [
-            NSAttributedString.Key(kCTFontAttributeName as String): ctFont,
-            NSAttributedString.Key(kCTForegroundColorAttributeName as String): textColorResolver(text.color).cgColor,
-            NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraph,
-        ]
-        let setter = CTFramesetterCreateWithAttributedString(NSAttributedString(string: text.string, attributes: attributes))
-        // Layout may have measured with rounding of its own, and Core Text omits a line that does not fit its frame
-        // entirely. A rectangle of one line therefore never wraps, and there is always room below.
+        let color = textColorResolver(text.color).cgColor
+        let layout = RenderTextLayout(text, color: color)
+        // Layout may have measured with rounding of its own. A rectangle of one line therefore never wraps, unless a
+        // limit of one line asks for an ellipsis instead.
         var width = rect.width
-        if rect.height < text.fontSize * 1.5 {
-            let natural = CTFramesetterSuggestFrameSizeWithConstraints(
-                setter, CFRange(location: 0, length: 0), nil, CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude), nil)
-            width = max(width, ceil(natural.width))
+        if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
+            width = max(width, ceil(layout.naturalWidth))
         }
         context.saveGState()
-        context.translateBy(x: rect.x, y: rect.y + rect.height)
+        context.translateBy(x: rect.x, y: rect.y)
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
-        let path = CGPath(rect: CGRect(x: 0, y: -rect.height, width: width, height: rect.height * 2), transform: nil)
-        CTFrameDraw(CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), path, nil), context)
+        layout.draw(width: width, in: context, color: color)
         context.restoreGState()
     }
 

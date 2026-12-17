@@ -41,6 +41,8 @@ public struct RenderStroke: Equatable, Sendable {
 
 public struct RenderText: Equatable, Sendable {
     public enum Alignment: Equatable, Sendable { case leading, center, trailing }
+    public enum Design: Equatable, Sendable { case `default`, serif, rounded, monospaced }
+    public enum Truncation: Equatable, Sendable { case head, middle, tail }
     public var string: String
     /// Nil selects the platform's system font; named fonts remain explicit resource references.
     public var fontName: String?
@@ -49,6 +51,21 @@ public struct RenderText: Equatable, Sendable {
     public var isItalic: Bool
     public var color: RenderColor
     public var alignment: Alignment
+    /// The weight from 100 (ultra light) to 900 (black); nil is regular, or bold when `isBold`.
+    public var weight: Double? = nil
+    /// The family of the system font, when no named font is used.
+    public var design: Design = .default
+    public var isUnderlined = false
+    public var isStrikethrough = false
+    /// Extra space after each character, in points.
+    public var kerning: Double = 0
+    /// Extra space between lines, in points.
+    public var lineSpacing: Double = 0
+    /// The most lines shown; the last one shown ends with an ellipsis when the text does not fit.
+    public var lineLimit: Int? = nil
+    public var truncation: Truncation = .tail
+    /// Digits all take the same width.
+    public var monospacedDigit = false
 
     /// Text wraps at the width of the destination rectangle. A rectangle less than 1.5 times the font size tall holds
     /// a single line, which does not wrap. Text is not clipped.
