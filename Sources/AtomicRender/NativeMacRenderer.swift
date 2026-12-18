@@ -424,6 +424,24 @@ import ImageIO
         let view = control.isActive ? ControlCanvas.active : ControlCanvas.inactive
         appearance.performAsCurrentDrawingAppearance {
             switch control.kind {
+            case .pushButton where control.isProminent:
+                // A prominent button has the accent, or its tint, as the color of its bezel: the cell of a button
+                // keeps that color, which a cell alone has no place for.
+                let button = NSButton(title: "", target: nil, action: nil)
+                button.bezelStyle = .push
+                button.controlSize = control.size.appKit
+                button.isEnabled = control.isEnabled
+                button.bezelColor = control.tint.map {
+                    NSColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: $0.alpha)
+                } ?? .controlAccentColor
+                guard let cell = button.cell as? NSButtonCell else { return }
+                cell.isHighlighted = control.isPressed
+                let margins = control.size.pushButtonMargins
+                let frame = NSRect(x: rect.x - margins.horizontal, y: rect.y + margins.top,
+                                   width: rect.width + 2 * margins.horizontal, height: rect.height)
+                view.addSubview(button)
+                defer { button.removeFromSuperview() }
+                cell.drawBezel(withFrame: frame, in: view)
             case .pushButton:
                 let cell = NSButtonCell(textCell: "")
                 cell.bezelStyle = .push
@@ -463,7 +481,9 @@ import ImageIO
                 context.restoreGState()
             }
         }
-        if let tint = control.tint, control.showsAccent { recolor(control, in: rect, with: tint, context: context) }
+        if let tint = control.tint, control.showsAccent, control.kind != .pushButton {
+            recolor(control, in: rect, with: tint, context: context)
+        }
     }
 
     /// AppKit draws controls in the system accent color only. A tint takes its place: over the part in the accent, the
