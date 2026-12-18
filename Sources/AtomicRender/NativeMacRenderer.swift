@@ -106,7 +106,7 @@ import ImageIO
                 context.translateBy(x: rect.x, y: rect.y + rect.height)
                 context.scaleBy(x: 1, y: -1)
                 let destination = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
-                if case let .systemSymbol(_, _, tint?) = image.source {
+                if case let .systemSymbol(_, _, tint?, .monochrome) = image.source {
                     context.clip(to: destination, mask: native)
                     context.setFillColor(textColorResolver(tint).cgColor)
                     context.fill(destination)
@@ -312,9 +312,24 @@ import ImageIO
             let bundle = bundlePath.flatMap(Bundle.init(path:)) ?? .main
             let image = bundle.image(forResource: NSImage.Name(name)) ?? NSImage(named: NSImage.Name(name))
             return rasterized(image)
-        case let .systemSymbol(name, pointSize, _):
+        case let .systemSymbol(name, pointSize, tint, mode):
+            // A monochrome symbol is drawn as a mask in its tint; the other modes carry their colors in the image.
+            func nsColor(_ color: RenderColor) -> NSColor {
+                let resolved = textColorResolver(color)
+                return NSColor(srgbRed: resolved.red, green: resolved.green, blue: resolved.blue, alpha: resolved.alpha)
+            }
+            var configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+            switch mode {
+            case .monochrome: break
+            case .hierarchical:
+                configuration = configuration.applying(.init(hierarchicalColor: nsColor(tint ?? .black)))
+            case let .palette(colors):
+                configuration = configuration.applying(.init(paletteColors: (colors.isEmpty ? [tint ?? .black] : colors).map(nsColor)))
+            case .multicolor:
+                configuration = configuration.applying(.preferringMulticolor())
+            }
             let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(.init(pointSize: pointSize, weight: .regular))
+                .withSymbolConfiguration(configuration)
             return rasterized(image)
         }
     }

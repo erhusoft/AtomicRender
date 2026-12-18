@@ -81,12 +81,24 @@ public struct RenderText: Equatable, Sendable {
     }
 }
 
+/// How the layers of a system symbol are colored.
+public enum RenderSymbolMode: Equatable, Sendable {
+    /// Every layer in the tint.
+    case monochrome
+    /// Each layer in the tint, the less important ones fainter.
+    case hierarchical
+    /// The layers in these colors, in order.
+    case palette([RenderColor])
+    /// The symbol's own colors.
+    case multicolor
+}
+
 public struct RenderImage: Equatable, Sendable {
     public enum Source: Equatable, Sendable {
         case encoded(Data)
         case file(URL)
         case named(String, bundlePath: String?)
-        case systemSymbol(String, pointSize: Double, tint: RenderColor?)
+        case systemSymbol(String, pointSize: Double, tint: RenderColor?, mode: RenderSymbolMode = .monochrome)
     }
     public enum Interpolation: Equatable, Sendable { case nearest, high }
     public var source: Source
