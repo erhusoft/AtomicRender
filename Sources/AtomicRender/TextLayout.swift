@@ -10,7 +10,10 @@ struct RenderTextLayout {
     let setter: CTFramesetter
     private let attributes: [NSAttributedString.Key: Any]
 
-    init(_ text: RenderText, color: CGColor? = nil) {
+    /// The parts with a background, an underline or a strikethrough, with the colors to draw them in.
+    private(set) var decorations: [(run: RenderTextRun, color: CGColor?)] = []
+
+    init(_ text: RenderText, color: CGColor? = nil, resolve: (RenderColor) -> RenderColor = { $0 }) {
         self.text = text
         font = Self.font(for: text)
         var alignment: CTTextAlignment = text.alignment == .center ? .center : text.alignment == .trailing ? .right : .left
@@ -33,7 +36,35 @@ struct RenderTextLayout {
         if let color { attributes[NSAttributedString.Key(kCTForegroundColorAttributeName as String)] = color }
         if text.kerning != 0 { attributes[NSAttributedString.Key(kCTKernAttributeName as String)] = text.kerning }
         self.attributes = attributes
-        setter = CTFramesetterCreateWithAttributedString(NSAttributedString(string: text.string, attributes: attributes))
+        let attributed = NSMutableAttributedString(string: text.string, attributes: attributes)
+        let length = (text.string as NSString).length
+        for run in text.runs {
+            let start = min(max(0, run.location), length)
+            let range = NSRange(location: start, length: min(max(0, run.length), length - start))
+            guard range.length > 0 else { continue }
+            var part = text
+            part.runs = []
+            if let name = run.fontName { part.fontName = name }
+            if let size = run.fontSize { part.fontSize = size }
+            if let weight = run.weight { part.weight = weight }
+            if let italic = run.isItalic { part.isItalic = italic }
+            var changes: [NSAttributedString.Key: Any] = [
+                NSAttributedString.Key(kCTFontAttributeName as String): Self.font(for: part) as CTFont,
+            ]
+            let runColor = run.color.map { resolve($0).cgColor }
+            if color != nil, let runColor {
+                changes[NSAttributedString.Key(kCTForegroundColorAttributeName as String)] = runColor
+            }
+            if let kerning = run.kerning { changes[NSAttributedString.Key(kCTKernAttributeName as String)] = kerning }
+            if let offset = run.baselineOffset, offset != 0 {
+                changes[NSAttributedString.Key(kCTBaselineOffsetAttributeName as String)] = offset
+            }
+            attributed.addAttributes(changes, range: range)
+            if run.background != nil || run.isUnderlined != nil || run.isStrikethrough != nil {
+                decorations.append((run, runColor ?? color))
+            }
+        }
+        setter = CTFramesetterCreateWithAttributedString(attributed)
     }
 
     /// The font of `text`: the named one, or the system font of its weight and design.
@@ -139,11 +170,40 @@ struct RenderTextLayout {
     /// the text and whose y axis goes up.
     func draw(width: Double, in context: CGContext, color: CGColor) {
         for (line, origin) in lines(width: width) {
+            let thickness = max(1, font.underlineThickness)
+            // The parts of this line that have a decoration of their own, from where to where along it.
+            let lineRange = CTLineGetStringRange(line)
+            let parts = decorations.compactMap { decoration -> (RenderTextRun, CGColor, CGFloat, CGFloat)? in
+                let start = max(decoration.run.location, lineRange.location)
+                let end = min(decoration.run.location + decoration.run.length, lineRange.location + lineRange.length)
+                guard end > start else { return nil }
+                let from = CTLineGetOffsetForStringIndex(line, start, nil)
+                let to = CTLineGetOffsetForStringIndex(line, end, nil)
+                return (decoration.run, decoration.color ?? color, origin.x + from, to - from)
+            }
+            var ascent: CGFloat = 0
+            var descent: CGFloat = 0
+            _ = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
+            for (run, _, x, width) in parts {
+                guard let background = run.background else { continue }
+                context.setFillColor(background.cgColor)
+                context.fill(CGRect(x: x, y: -origin.y - descent, width: width, height: ascent + descent))
+            }
             context.textPosition = CGPoint(x: origin.x, y: -origin.y)
             CTLineDraw(line, context)
+            for (run, partColor, x, width) in parts {
+                context.setFillColor(partColor)
+                if run.isUnderlined == true {
+                    context.fill(CGRect(x: x, y: -origin.y + font.underlinePosition - thickness / 2, width: width,
+                                        height: thickness))
+                }
+                if run.isStrikethrough == true {
+                    context.fill(CGRect(x: x, y: -origin.y + font.xHeight / 2 - thickness / 2, width: width,
+                                        height: thickness))
+                }
+            }
             guard text.isUnderlined || text.isStrikethrough else { continue }
             let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(line)
-            let thickness = max(1, font.underlineThickness)
             context.setFillColor(color)
             if text.isUnderlined {
                 let y = -origin.y + font.underlinePosition - thickness / 2

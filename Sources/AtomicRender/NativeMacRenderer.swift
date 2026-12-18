@@ -414,7 +414,7 @@ import ImageIO
     private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return }
         let color = textColorResolver(text.color).cgColor
-        var layout = RenderTextLayout(text, color: color)
+        var layout = RenderTextLayout(text, color: color, resolve: textColorResolver)
         // Layout may have measured with rounding of its own. A rectangle of one line therefore never wraps, unless a
         // limit of one line asks for an ellipsis instead, or the text is to shrink to fit.
         let fits = text.minimumScaleFactor < 1 || text.allowsTightening
@@ -475,7 +475,7 @@ import ImageIO
 
 private extension RenderPoint { var cgPoint: CGPoint { CGPoint(x: x, y: y) } }
 private extension RenderRect { var cgRect: CGRect { CGRect(x: x, y: y, width: width, height: height) } }
-private extension RenderColor {
+extension RenderColor {
     var cgColor: CGColor { CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
 }
 private extension RenderPath {

@@ -1,7 +1,7 @@
 import Foundation
 
 /// Unpremultiplied sRGB components. The executor converts to its native destination color space.
-public struct RenderColor: Equatable, Sendable {
+public struct RenderColor: Hashable, Sendable {
     public var red: Double
     public var green: Double
     public var blue: Double
@@ -81,6 +81,8 @@ public struct RenderText: Equatable, Sendable {
     public var minimumScaleFactor: Double = 1
     /// Whether the characters may come a little closer to fit before the text shrinks or is truncated.
     public var allowsTightening = false
+    /// Parts of the text set differently from the rest, in order and not overlapping.
+    public var runs: [RenderTextRun] = []
 
     /// Text wraps at the width of the destination rectangle. A rectangle less than 1.5 times the font size tall holds
     /// a single line, which does not wrap. Text is not clipped.
@@ -89,6 +91,32 @@ public struct RenderText: Equatable, Sendable {
                 alignment: Alignment = .leading) {
         self.string = string; self.fontName = fontName; self.fontSize = fontSize
         self.isBold = isBold; self.isItalic = isItalic; self.color = color; self.alignment = alignment
+    }
+}
+
+/// A part of a text set differently from the rest. What it leaves `nil` is as the whole text has it.
+public struct RenderTextRun: Hashable, Sendable {
+    /// Where the part starts and how long it is, in UTF-16 code units of the text's string.
+    public var location: Int
+    public var length: Int
+    public var fontName: String?
+    public var fontSize: Double?
+    /// The weight from 100 to 900.
+    public var weight: Double?
+    public var isItalic: Bool?
+    public var color: RenderColor?
+    /// A color filled behind the part's letters.
+    public var background: RenderColor?
+    public var isUnderlined: Bool?
+    public var isStrikethrough: Bool?
+    /// Extra space after each character, in points.
+    public var kerning: Double?
+    /// How far the part's letters are raised above the line, in points.
+    public var baselineOffset: Double?
+
+    public init(location: Int, length: Int) {
+        self.location = location
+        self.length = length
     }
 }
 
