@@ -92,6 +92,10 @@ import ImageIO
                 guard !path.elements.isEmpty else { continue }
                 context.saveGState()
                 context.setLineWidth(style.width)
+                let cap: CGLineCap = switch style.lineCap { case .butt: .butt; case .round: .round; case .square: .square }
+                let join: CGLineJoin = switch style.lineJoin { case .miter: .miter; case .round: .round; case .bevel: .bevel }
+                context.setLineCap(cap)
+                context.setLineJoin(join)
                 context.setMiterLimit(style.miterLimit)
                 context.setLineDash(phase: style.dashPhase, lengths: style.dash.map { CGFloat($0) })
                 context.addPath(path.cgPath)
@@ -347,7 +351,51 @@ import ImageIO
             context.drawRadialGradient(gradient, startCenter: center.cgPoint, startRadius: start,
                                        endCenter: center.cgPoint, endRadius: end,
                                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        case let .conicGradient(stops, center, angle):
+            guard angle.isFinite else { throw RenderError.invalidGradient }
+            try drawConic(stops, center: center, angle: angle, in: context)
         }
+    }
+
+    /// Fills the clip with thin wedges around `center`, each in the color of the gradient at its middle.
+    /// Core Graphics has no conic gradient that this SDK exposes, so the wedges stand for one.
+    private func drawConic(_ stops: [RenderGradientStop], center: RenderPoint, angle: Double, in context: CGContext) throws {
+        guard !stops.isEmpty, stops.allSatisfy({ $0.location.isFinite && (0...1).contains($0.location) }) else {
+            throw RenderError.invalidGradient
+        }
+        let bounds = context.boundingBoxOfClipPath
+        let corners = [CGPoint(x: bounds.minX, y: bounds.minY), CGPoint(x: bounds.maxX, y: bounds.minY),
+                       CGPoint(x: bounds.minX, y: bounds.maxY), CGPoint(x: bounds.maxX, y: bounds.maxY)]
+        let radius = corners.map { hypot($0.x - center.x, $0.y - center.y) }.max() ?? 0
+        guard radius.isFinite, radius > 0 else { return }
+        func color(at t: Double) -> RenderColor {
+            guard let after = stops.firstIndex(where: { $0.location >= t }) else { return stops[stops.count - 1].color }
+            guard after > 0 else { return stops[0].color }
+            let lower = stops[after - 1], upper = stops[after]
+            let span = upper.location - lower.location
+            let f = span > 0 ? (t - lower.location) / span : 1
+            func mix(_ a: Double, _ b: Double) -> Double { a + (b - a) * f }
+            return RenderColor(red: mix(lower.color.red, upper.color.red), green: mix(lower.color.green, upper.color.green),
+                               blue: mix(lower.color.blue, upper.color.blue), alpha: mix(lower.color.alpha, upper.color.alpha))
+        }
+        let wedges = 360
+        let step = 2 * Double.pi / Double(wedges)
+        context.saveGState()
+        context.setShouldAntialias(false)
+        for index in 0..<wedges {
+            let start = angle + Double(index) * step
+            // Without antialiasing, wedges that share an edge cover each pixel once, so translucent colors leave no seams.
+            let end = start + step
+            let c = color(at: (Double(index) + 0.5) / Double(wedges))
+            context.setFillColor(CGColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: c.alpha))
+            context.beginPath()
+            context.move(to: center.cgPoint)
+            context.addLine(to: CGPoint(x: center.x + radius * cos(start), y: center.y + radius * sin(start)))
+            context.addLine(to: CGPoint(x: center.x + radius * cos(end), y: center.y + radius * sin(end)))
+            context.closePath()
+            context.fillPath()
+        }
+        context.restoreGState()
     }
 
     private func gradient(_ stops: [RenderGradientStop]) throws -> CGGradient {

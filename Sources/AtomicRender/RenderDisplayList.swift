@@ -25,17 +25,28 @@ public enum RenderPaint: Equatable, Sendable {
     /// Locations are in [0, 1], ordered nondecreasingly; endpoints are in drawing coordinates.
     case linearGradient(stops: [RenderGradientStop], start: RenderPoint, end: RenderPoint)
     case radialGradient(stops: [RenderGradientStop], center: RenderPoint, startRadius: Double, endRadius: Double)
+    /// Turns around `center`, clockwise on screen, starting at `angle` radians from the positive x axis.
+    case conicGradient(stops: [RenderGradientStop], center: RenderPoint, angle: Double)
 }
 
 public enum RenderFillRule: Equatable, Sendable { case nonZero, evenOdd }
 
 public struct RenderStroke: Equatable, Sendable {
+    /// How the open ends of a stroke are drawn.
+    public enum LineCap: Equatable, Sendable { case butt, round, square }
+    /// How the corners of a stroke are drawn.
+    public enum LineJoin: Equatable, Sendable { case miter, round, bevel }
+
     public var width: Double
+    public var lineCap: LineCap
+    public var lineJoin: LineJoin
     public var miterLimit: Double
     public var dash: [Double]
     public var dashPhase: Double
-    public init(width: Double = 1, miterLimit: Double = 10, dash: [Double] = [], dashPhase: Double = 0) {
-        self.width = width; self.miterLimit = miterLimit; self.dash = dash; self.dashPhase = dashPhase
+    public init(width: Double = 1, lineCap: LineCap = .butt, lineJoin: LineJoin = .miter, miterLimit: Double = 10,
+                dash: [Double] = [], dashPhase: Double = 0) {
+        self.width = width; self.lineCap = lineCap; self.lineJoin = lineJoin
+        self.miterLimit = miterLimit; self.dash = dash; self.dashPhase = dashPhase
     }
 }
 
