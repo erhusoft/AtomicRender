@@ -233,6 +233,10 @@ public struct RenderControl: Hashable, Sendable {
     public enum Kind: Hashable, Sendable {
         /// A rounded push button.
         case pushButton
+        /// The box of a checkbox, without its title.
+        case checkbox
+        /// The track and knob of a switch.
+        case `switch`
     }
 
     public enum Size: Hashable, Sendable {
@@ -247,14 +251,33 @@ public struct RenderControl: Hashable, Sendable {
     public var isProminent: Bool
     /// Whether it is drawn for the dark appearance.
     public var isDark: Bool
+    /// Whether a checkbox is ticked or a switch is on.
+    public var isOn: Bool
+    /// Whether its window is the key window of the active app: only then do controls show the accent color.
+    public var isActive: Bool
+    /// The color that takes the place of the system accent, if any.
+    public var tint: RenderColor?
 
-    public init(_ kind: Kind, size: Size = .regular, isPressed: Bool = false, isEnabled: Bool = true,
-                isProminent: Bool = false, isDark: Bool = false) {
+    public init(_ kind: Kind, size: Size = .regular, isOn: Bool = false, isPressed: Bool = false,
+                isEnabled: Bool = true, isProminent: Bool = false, isDark: Bool = false, isActive: Bool = true,
+                tint: RenderColor? = nil) {
         self.kind = kind
         self.size = size
+        self.isOn = isOn
         self.isPressed = isPressed
         self.isEnabled = isEnabled
         self.isProminent = isProminent
         self.isDark = isDark
+        self.isActive = isActive
+        self.tint = tint
+    }
+
+    /// Whether it shows the accent color, which a tint replaces.
+    var showsAccent: Bool {
+        guard isActive, isEnabled else { return false }
+        return switch kind {
+        case .pushButton: isProminent
+        case .checkbox, .switch: isOn
+        }
     }
 }

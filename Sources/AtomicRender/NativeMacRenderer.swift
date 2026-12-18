@@ -412,7 +412,7 @@ import ImageIO
         return gradient
     }
 
-    /// Draws the bezel of `control` with AppKit's own cell, in the appearance it asks for.
+    /// Draws `control` with AppKit's own cells and controls, in the appearance and state it asks for.
     private func draw(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0 else { return }
         let appearance = NSAppearance(named: control.isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
@@ -420,6 +420,8 @@ import ImageIO
         NSGraphicsContext.saveGraphicsState()
         NSGraphicsContext.current = graphics
         defer { NSGraphicsContext.restoreGraphicsState() }
+        // A view outside any window draws as in the key window; one in a window that is not key, as inactive.
+        let view = control.isActive ? ControlCanvas.active : ControlCanvas.inactive
         appearance.performAsCurrentDrawingAppearance {
             switch control.kind {
             case .pushButton:
@@ -433,9 +435,54 @@ import ImageIO
                 let margins = control.size.pushButtonMargins
                 let frame = NSRect(x: rect.x - margins.horizontal, y: rect.y + margins.top,
                                    width: rect.width + 2 * margins.horizontal, height: rect.height)
-                cell.drawBezel(withFrame: frame, in: FlippedControlView.shared)
+                cell.drawBezel(withFrame: frame, in: view)
+            case .checkbox:
+                let cell = NSButtonCell(textCell: "")
+                cell.setButtonType(.switch)
+                cell.imagePosition = .imageOnly
+                cell.controlSize = control.size.appKit
+                cell.state = control.isOn ? .on : .off
+                cell.isEnabled = control.isEnabled
+                cell.isHighlighted = control.isPressed
+                // The cell is larger than the box it draws, which sits in its middle.
+                let size = cell.cellSize
+                let frame = NSRect(x: rect.x + (rect.width - size.width) / 2, y: rect.y + (rect.height - size.height) / 2,
+                                   width: size.width, height: size.height)
+                cell.draw(withFrame: frame, in: view)
+            case .switch:
+                let toggle = NSSwitch(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height))
+                toggle.controlSize = control.size.appKit
+                toggle.state = control.isOn ? .on : .off
+                toggle.isEnabled = control.isEnabled
+                view.addSubview(toggle)
+                defer { toggle.removeFromSuperview() }
+                context.saveGState()
+                // The switch draws a point above its frame; this puts it where AppKit shows it in a window.
+                context.translateBy(x: rect.x, y: rect.y + 1)
+                toggle.displayIgnoringOpacity(toggle.bounds, in: graphics)
+                context.restoreGState()
             }
         }
+        if let tint = control.tint, control.showsAccent { recolor(control, in: rect, with: tint, context: context) }
+    }
+
+    /// AppKit draws controls in the system accent color only. A tint takes its place: over the part in the accent, the
+    /// hue and saturation of the tint replace those of the drawing, which keeps its lightness, so white stays white.
+    private func recolor(_ control: RenderControl, in rect: RenderRect, with tint: RenderColor, context: CGContext) {
+        let bounds = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+        let radius: Double = switch control.kind {
+        case .pushButton: 5
+        case .checkbox: min(rect.width, rect.height) * 0.22
+        case .switch: min(rect.width, rect.height) / 2
+        }
+        let shape = control.kind == .switch ? bounds.offsetBy(dx: 0, dy: 1) : bounds
+        context.saveGState()
+        context.addPath(CGPath(roundedRect: shape, cornerWidth: radius, cornerHeight: radius, transform: nil))
+        context.clip()
+        context.setBlendMode(.color)
+        context.setFillColor(CGColor(srgbRed: tint.red, green: tint.green, blue: tint.blue, alpha: tint.alpha))
+        context.fill(shape)
+        context.restoreGState()
     }
 
     private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
@@ -549,10 +596,24 @@ private extension RenderBlendMode {
 }
 #endif
 
-/// The view AppKit cells are drawn for: flipped, as the renderer's drawing is.
-private final class FlippedControlView: NSView {
-    @MainActor static let shared = FlippedControlView(frame: .zero)
+/// The views AppKit cells are drawn for: flipped, as the renderer's drawing is.
+private final class ControlCanvas: NSView {
     override var isFlipped: Bool { true }
+
+    /// Outside any window, so that controls look as in the key window.
+    @MainActor static let active = ControlCanvas(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000))
+
+    /// The window that holds ``inactive``: a view does not keep its window.
+    @MainActor private static let inactiveWindow: NSWindow = {
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1000, height: 1000), styleMask: [.borderless],
+                              backing: .buffered, defer: true)
+        window.isReleasedWhenClosed = false
+        window.contentView = ControlCanvas(frame: NSRect(x: 0, y: 0, width: 1000, height: 1000))
+        return window
+    }()
+
+    /// In a window that is never shown, and so never key, so that controls look inactive.
+    @MainActor static var inactive: ControlCanvas { inactiveWindow.contentView as! ControlCanvas }
 }
 
 extension RenderControl.Size {
