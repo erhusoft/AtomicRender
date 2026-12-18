@@ -22,12 +22,14 @@ import ImageIO
         self.shadowOffsetYSign = shadowOffsetYSign
     }
 
-    private enum Scope { case state, layer, blur }
+    private enum Scope { case state, layer, blur, mask, projection }
 
     /// What an offscreen group does to its pixels before they are drawn back.
     private enum Filter {
         case blur(radius: Double)
         case colorMatrix(RenderColorMatrix)
+        case mask(CGImage)
+        case projection(RenderProjection, origin: CGPoint)
     }
 
     /// A group being drawn apart: the context to return to, and where the result goes in its device pixels.
@@ -44,11 +46,15 @@ import ImageIO
         for command in list.commands {
             switch command {
             case .save: validation.append(.state)
-            case .beginLayer: validation.append(.layer)
+            case .beginLayer, .beginBlend: validation.append(.layer)
             case .beginBlur, .beginColorMatrix: validation.append(.blur)
+            case .beginMask: validation.append(.mask)
+            case .beginProjection: validation.append(.projection)
             case .restore: guard validation.popLast() == .state else { throw RenderError.unbalancedState }
             case .endLayer: guard validation.popLast() == .layer else { throw RenderError.unbalancedState }
             case .endBlur, .endColorMatrix: guard validation.popLast() == .blur else { throw RenderError.unbalancedState }
+            case .endMask: guard validation.popLast() == .mask else { throw RenderError.unbalancedState }
+            case .endProjection: guard validation.popLast() == .projection else { throw RenderError.unbalancedState }
             default: break
             }
         }
@@ -62,7 +68,7 @@ import ImageIO
         var blurs: [BlurFrame] = []
         defer {
             // An error may leave scopes open; those of offscreen contexts are simply dropped with them.
-            for (scope, owner) in scopes.reversed() where owner === target && scope != .blur {
+            for (scope, owner) in scopes.reversed() where owner === target && (scope == .state || scope == .layer) {
                 if scope == .layer { target.endTransparencyLayer() }
                 target.restoreGState()
             }
@@ -135,8 +141,24 @@ import ImageIO
                 }
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
                 scopes.append((.layer, context))
+            case let .beginBlend(mode):
+                context.saveGState()
+                context.setBlendMode(mode.cgBlendMode)
+                context.beginTransparencyLayer(auxiliaryInfo: nil)
+                scopes.append((.layer, context))
             case .endLayer:
                 context.endTransparencyLayer(); context.restoreGState(); scopes.removeLast()
+            case let .beginMask(mask, bounds):
+                let frame = try beginMask(mask, bounds: bounds, in: context)
+                blurs.append(frame)
+                scopes.append((.mask, context))
+                context = frame.offscreen
+            case let .beginProjection(transform, bounds):
+                let frame = try beginOffscreen(.projection(transform, origin: bounds.cgRect.origin),
+                                               spread: 0, bounds: bounds, in: context, clipsInput: false)
+                blurs.append(frame)
+                scopes.append((.projection, context))
+                context = frame.offscreen
             case let .beginBlur(radius, bounds):
                 let frame = try beginBlur(radius: radius, bounds: bounds, in: context)
                 blurs.append(frame)
@@ -147,11 +169,11 @@ import ImageIO
                 blurs.append(frame)
                 scopes.append((.blur, context))
                 context = frame.offscreen
-            case .endBlur, .endColorMatrix:
+            case .endBlur, .endColorMatrix, .endMask, .endProjection:
                 let frame = blurs.removeLast()
                 scopes.removeLast()
                 context = frame.parent
-                endBlur(frame)
+                endOffscreen(frame)
             }
         }
         if missingImage { throw RenderError.imageUnavailable }
@@ -165,30 +187,61 @@ import ImageIO
         return try beginOffscreen(.blur(radius: pixels), spread: ceil(pixels * 3), bounds: bounds, in: context)
     }
 
-    /// Opens an offscreen bitmap that covers `bounds` grown by `spread` device pixels, with the transform of `context`.
+    private func beginMask(_ mask: RenderDisplayList, bounds: RenderRect, in parent: CGContext) throws -> BlurFrame {
+        let device = deviceBounds(bounds, spread: 0, in: parent, clipsInput: true)
+        let stencil = try bitmap(device)
+        stencil.translateBy(x: -device.minX, y: -device.minY)
+        stencil.concatenate(parent.ctm)
+        stencil.translateBy(x: bounds.x, y: bounds.y)
+        do { try render(mask, in: stencil) }
+        catch RenderError.imageUnavailable { /* Missing images contribute transparent mask pixels. */ }
+        guard let image = stencil.makeImage() else { throw RenderError.bitmapCreationFailed }
+        return try beginOffscreen(.mask(image), spread: 0, bounds: bounds, in: parent)
+    }
+
+    /// Opens an offscreen bitmap that covers the input in device pixels.
     private func beginOffscreen(_ filter: Filter, spread: Double, bounds: RenderRect,
-                                in context: CGContext) throws -> BlurFrame {
-        let ctm = context.ctm
-        var device = bounds.cgRect.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
-        // A clipped context never shows more than its clip, so the bitmap need not be larger.
-        let visible = context.boundingBoxOfClipPath.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
-        device = device.intersection(visible)
-        if device.isNull || device.isEmpty { device = CGRect(x: 0, y: 0, width: 1, height: 1) }
-        guard device.width <= 32768, device.height <= 32768,
-              let offscreen = CGContext(data: nil, width: Int(device.width), height: Int(device.height),
-                                        bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
-                                        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
-            throw RenderError.bitmapCreationFailed
-        }
+                                in context: CGContext, clipsInput: Bool = true) throws -> BlurFrame {
+        let device = deviceBounds(bounds, spread: spread, in: context, clipsInput: clipsInput)
+        let offscreen = try bitmap(device)
         offscreen.translateBy(x: -device.minX, y: -device.minY)
-        offscreen.concatenate(ctm)
+        offscreen.concatenate(context.ctm)
         return BlurFrame(parent: context, offscreen: offscreen, device: device, filter: filter)
     }
 
-    /// Blurs what the frame's bitmap holds and draws it in the parent, in the same device pixels.
-    private func endBlur(_ frame: BlurFrame) {
+    private func deviceBounds(_ bounds: RenderRect, spread: Double, in context: CGContext, clipsInput: Bool) -> CGRect {
+        let ctm = context.ctm
+        var device = bounds.cgRect.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
+        if clipsInput {
+            let visible = context.boundingBoxOfClipPath.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
+            device = device.intersection(visible)
+        }
+        return device.isNull || device.isEmpty ? CGRect(x: 0, y: 0, width: 1, height: 1) : device
+    }
+
+    private func bitmap(_ device: CGRect) throws -> CGContext {
+        guard device.width.isFinite, device.height.isFinite, device.width <= 32768, device.height <= 32768,
+              let bitmap = CGContext(data: nil, width: Int(device.width), height: Int(device.height),
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            throw RenderError.bitmapCreationFailed
+        }
+        return bitmap
+    }
+
+    /// Draws the result back into the parent bitmap in device coordinates.
+    private func endOffscreen(_ frame: BlurFrame) {
+        if case let .mask(stencil) = frame.filter {
+            let source = frame.offscreen
+            source.saveGState()
+            source.concatenate(source.ctm.inverted())
+            source.setBlendMode(.destinationIn)
+            source.draw(stencil, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
+            source.restoreGState()
+        }
         guard let drawn = frame.offscreen.makeImage() else { return }
         var result = drawn
+        var destination = frame.device
         let input = CIImage(cgImage: drawn)
         let filter: CIFilter?
         switch frame.filter {
@@ -204,19 +257,51 @@ import ImageIO
                 "inputBVector": vector(matrix.b), "inputAVector": vector(matrix.a),
                 "inputBiasVector": CIVector(x: matrix.r[4], y: matrix.g[4], z: matrix.b[4], w: matrix.a[4]),
             ])
+        case .mask:
+            filter = nil
+        case let .projection(projection, origin):
+            guard let output = project(input, from: frame.device, using: projection, origin: origin, in: frame.parent)
+            else { return }
+            destination = output.extent.integral.intersection(frame.parent.boundingBoxOfClipPath.applying(frame.parent.ctm).integral)
+            guard !destination.isEmpty, destination.width <= 32768, destination.height <= 32768,
+                  let projected = Self.sRGBContext.createCGImage(output, from: destination) else { return }
+            result = projected
+            filter = nil
         }
-        if let filter {
-            if let output = filter.outputImage?.cropped(to: input.extent),
-               let blurred = context(for: frame.filter)
-                .createCGImage(output, from: input.extent) {
-                result = blurred
-            }
+        if let filter, let output = filter.outputImage?.cropped(to: input.extent),
+           let filtered = context(for: frame.filter).createCGImage(output, from: input.extent) {
+            result = filtered
         }
         let parent = frame.parent
         parent.saveGState()
         parent.concatenate(parent.ctm.inverted())
-        parent.draw(result, in: frame.device)
+        parent.draw(result, in: destination)
         parent.restoreGState()
+    }
+
+    private func project(_ image: CIImage, from box: CGRect, using projection: RenderProjection, origin: CGPoint,
+                         in context: CGContext) -> CIImage? {
+        let ctm = context.ctm
+        let inverse = ctm.inverted()
+        var parameters: [String: Any] = [kCIInputImageKey: image]
+        let corners: [(String, CGPoint)] = [
+            ("inputTopLeft", CGPoint(x: box.minX, y: box.maxY)),
+            ("inputTopRight", CGPoint(x: box.maxX, y: box.maxY)),
+            ("inputBottomLeft", CGPoint(x: box.minX, y: box.minY)),
+            ("inputBottomRight", CGPoint(x: box.maxX, y: box.minY)),
+        ]
+        for (key, corner) in corners {
+            let point = corner.applying(inverse)
+            let x = point.x - origin.x, y = point.y - origin.y
+            let depth = x * projection.xPerspective + y * projection.yPerspective + projection.depth
+            guard depth > 0.001 else { return nil }
+            let t = projection.affine
+            let projected = CGPoint(x: (t.a * x + t.c * y + t.tx) / depth + origin.x,
+                                    y: (t.b * x + t.d * y + t.ty) / depth + origin.y).applying(ctm)
+            guard projected.x.isFinite, projected.y.isFinite else { return nil }
+            parameters[key] = CIVector(cgPoint: projected)
+        }
+        return CIFilter(name: "CIPerspectiveTransform", parameters: parameters)?.outputImage
     }
 
     private static let blurContext = CIContext(options: [.useSoftwareRenderer: false])
@@ -358,6 +443,33 @@ private extension RenderPath {
             }
         }
         return path
+    }
+}
+private extension RenderBlendMode {
+    var cgBlendMode: CGBlendMode {
+        switch self {
+        case .normal: .normal
+        case .multiply: .multiply
+        case .screen: .screen
+        case .overlay: .overlay
+        case .darken: .darken
+        case .lighten: .lighten
+        case .colorDodge: .colorDodge
+        case .colorBurn: .colorBurn
+        case .softLight: .softLight
+        case .hardLight: .hardLight
+        case .difference: .difference
+        case .exclusion: .exclusion
+        case .hue: .hue
+        case .saturation: .saturation
+        case .color: .color
+        case .luminosity: .luminosity
+        case .sourceAtop: .sourceAtop
+        case .destinationOver: .destinationOver
+        case .destinationOut: .destinationOut
+        case .plusDarker: .plusDarker
+        case .plusLighter: .plusLighter
+        }
     }
 }
 #endif

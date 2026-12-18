@@ -31,6 +31,21 @@ public struct RenderTransform: Equatable, Sendable {
     }
 }
 
+/// A projective transform in local, top-left coordinates.
+public struct RenderProjection: Equatable, Sendable {
+    public var affine: RenderTransform
+    public var xPerspective: Double
+    public var yPerspective: Double
+    public var depth: Double
+
+    public init(affine: RenderTransform, xPerspective: Double, yPerspective: Double, depth: Double = 1) {
+        self.affine = affine
+        self.xPerspective = xPerspective
+        self.yPerspective = yPerspective
+        self.depth = depth
+    }
+}
+
 public struct RenderPath: Equatable, Sendable {
     public enum Element: Equatable, Sendable {
         case move(RenderPoint)

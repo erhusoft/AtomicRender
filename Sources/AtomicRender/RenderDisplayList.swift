@@ -118,6 +118,13 @@ public struct RenderShadow: Equatable, Sendable {
     }
 }
 
+/// Compositing modes for a group and the pixels behind it.
+public enum RenderBlendMode: String, Equatable, Sendable {
+    case normal, multiply, screen, overlay, darken, lighten, colorDodge, colorBurn
+    case softLight, hardLight, difference, exclusion, hue, saturation, color, luminosity
+    case sourceAtop, destinationOver, destinationOut, plusDarker, plusLighter
+}
+
 /// Resolved visual data only: no views, attributes, event handlers or animation closures.
 public enum RenderCommand: Equatable, Sendable {
     case fill(RenderPath, paint: RenderPaint, rule: RenderFillRule = .nonZero)
@@ -133,6 +140,12 @@ public enum RenderCommand: Equatable, Sendable {
     /// Opacity and shadow apply to the group as a whole. Must be closed by endLayer.
     case beginLayer(opacity: Double = 1, shadow: RenderShadow? = nil)
     case endLayer
+    case beginBlend(RenderBlendMode)
+    /// The mask uses local coordinates relative to the bounds.
+    case beginMask(RenderDisplayList, bounds: RenderRect)
+    case endMask
+    case beginProjection(RenderProjection, bounds: RenderRect)
+    case endProjection
     /// What follows, up to the matching endBlur, is drawn apart and blurred with this radius. `bounds` is the region
     /// it covers before blurring, in the current coordinates; the blur may spread up to three radii beyond it.
     case beginBlur(radius: Double, bounds: RenderRect)
