@@ -128,6 +128,7 @@ public enum RenderCommand: Equatable, Sendable {
     case restore
     case transform(RenderTransform)
     case clip(RenderPath, rule: RenderFillRule = .nonZero)
+    case clipAliased(RenderPath, rule: RenderFillRule = .nonZero)
     case opacity(Double)
     /// Opacity and shadow apply to the group as a whole. Must be closed by endLayer.
     case beginLayer(opacity: Double = 1, shadow: RenderShadow? = nil)

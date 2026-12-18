@@ -119,6 +119,11 @@ import ImageIO
             case let .clip(path, rule):
                 context.addPath(path.cgPath)
                 context.clip(using: rule == .evenOdd ? .evenOdd : .winding)
+            case let .clipAliased(path, rule):
+                context.setShouldAntialias(false)
+                context.addPath(path.cgPath)
+                context.clip(using: rule == .evenOdd ? .evenOdd : .winding)
+                context.setShouldAntialias(true)
             case let .opacity(alpha): context.setAlpha(alpha)
             case let .beginLayer(alpha, shadow):
                 context.saveGState()

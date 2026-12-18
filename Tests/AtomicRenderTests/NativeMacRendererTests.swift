@@ -82,6 +82,20 @@ import UniformTypeIdentifiers
         }
     }
 
+    @Test func aliasedClipLeavesNoPartiallyCoveredPixels() throws {
+        let path = RenderPath.ellipse(in: .init(x: 1, y: 1, width: 8, height: 8))
+        let canvas = RenderPath.rect(.init(x: 0, y: 0, width: 10, height: 10))
+        let renderer = NativeMacRenderer()
+        for clip in [RenderCommand.clip(path), .clipAliased(path)] {
+            let image = try renderer.image(.init(commands: [
+                .save, clip, .fill(canvas, paint: .color(.white)), .restore,
+            ]), width: 10, height: 10)
+            let alpha = try (0..<10).flatMap { y in try (0..<10).map { x in try pixel(image, x, y)[3] } }
+            #expect(alpha.contains(0) && alpha.contains(255))
+            #expect(alpha.contains { (1..<255).contains($0) } == (clip == .clip(path)))
+        }
+    }
+
     @Test func opacityCompositesTheWholeGroupAndMalformedScopesFail() throws {
         let path = RenderPath.rect(.init(x: 0, y: 0, width: 10, height: 10))
         let renderer = NativeMacRenderer()
