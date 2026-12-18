@@ -464,9 +464,45 @@ import ImageIO
                 cell.isHighlighted = control.isPressed
                 // The cell is larger than the box it draws, which sits in its middle.
                 let size = cell.cellSize
-                let frame = NSRect(x: rect.x + (rect.width - size.width) / 2, y: rect.y + (rect.height - size.height) / 2,
+                let frame = NSRect(x: rect.x + (rect.width - size.width) / 2,
+                                   y: rect.y + (rect.height - size.height) / 2 + control.size.stepperOffset,
                                    width: size.width, height: size.height)
                 cell.draw(withFrame: frame, in: view)
+            case .slider:
+                // A slider draws through its view, which also keeps its fill color.
+                let slider = NSSlider(value: min(1, max(0, control.value)), minValue: 0, maxValue: 1, target: nil, action: nil)
+                slider.controlSize = control.size.appKit
+                slider.isEnabled = control.isEnabled
+                if control.tickMarks > 1 {
+                    slider.numberOfTickMarks = control.tickMarks
+                    slider.allowsTickMarkValuesOnly = true
+                    slider.tickMarkPosition = .below
+                }
+                if let tint = control.tint {
+                    slider.trackFillColor = NSColor(srgbRed: tint.red, green: tint.green, blue: tint.blue, alpha: tint.alpha)
+                }
+                guard let cell = slider.cell as? NSSliderCell else { return }
+                cell.isHighlighted = control.isPressed
+                // The cell is taller than its bar, which sits in its middle.
+                let height = cell.cellSize.height
+                slider.frame = NSRect(x: 0, y: 0, width: rect.width, height: height)
+                view.addSubview(slider)
+                defer { slider.removeFromSuperview() }
+                context.saveGState()
+                context.translateBy(x: rect.x, y: rect.y + (rect.height - height) / 2 + control.size.sliderOffset)
+                slider.displayIgnoringOpacity(slider.bounds, in: graphics)
+                context.restoreGState()
+            case .stepper:
+                // A stepper draws through its view, at its own size, which fills the rectangle.
+                let stepper = NSStepper(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height))
+                stepper.controlSize = control.size.appKit
+                stepper.isEnabled = control.isEnabled
+                view.addSubview(stepper)
+                defer { stepper.removeFromSuperview() }
+                context.saveGState()
+                context.translateBy(x: rect.x, y: rect.y + control.size.stepperOffset)
+                stepper.displayIgnoringOpacity(stepper.bounds, in: graphics)
+                context.restoreGState()
             case .switch:
                 let toggle = NSSwitch(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height))
                 toggle.controlSize = control.size.appKit
@@ -481,7 +517,7 @@ import ImageIO
                 context.restoreGState()
             }
         }
-        if let tint = control.tint, control.showsAccent, control.kind != .pushButton {
+        if let tint = control.tint, control.showsAccent, control.kind == .checkbox || control.kind == .switch {
             recolor(control, in: rect, with: tint, context: context)
         }
     }
@@ -491,7 +527,7 @@ import ImageIO
     private func recolor(_ control: RenderControl, in rect: RenderRect, with tint: RenderColor, context: CGContext) {
         let bounds = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
         let radius: Double = switch control.kind {
-        case .pushButton: 5
+        case .pushButton, .slider, .stepper: 5
         case .checkbox: min(rect.width, rect.height) * 0.22
         case .switch: min(rect.width, rect.height) / 2
         }
@@ -643,6 +679,22 @@ extension RenderControl.Size {
         case .small: .small
         case .regular: .regular
         case .large: .large
+        }
+    }
+
+    /// How far below the middle of its cell a slider's bar is drawn, so that it sits in the middle of its rectangle.
+    var sliderOffset: Double {
+        switch self {
+        case .mini, .small: 0
+        case .regular, .large: 2
+        }
+    }
+
+    /// How far a stepper is moved for its arrows to sit where AppKit shows them in a window.
+    var stepperOffset: Double {
+        switch self {
+        case .small: 1
+        case .mini, .regular, .large: 0
         }
     }
 

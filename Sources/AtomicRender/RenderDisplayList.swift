@@ -237,6 +237,10 @@ public struct RenderControl: Hashable, Sendable {
         case checkbox
         /// The track and knob of a switch.
         case `switch`
+        /// The bar and knob of a horizontal slider, with ``RenderControl/value`` as where the knob is.
+        case slider
+        /// The pair of arrows of a stepper.
+        case stepper
     }
 
     public enum Size: Hashable, Sendable {
@@ -257,10 +261,14 @@ public struct RenderControl: Hashable, Sendable {
     public var isActive: Bool
     /// The color that takes the place of the system accent, if any.
     public var tint: RenderColor?
+    /// Where a slider's knob is, from 0 at the start of its bar to 1 at the end.
+    public var value: Double
+    /// How many tick marks a slider has, which its knob stops on; none without.
+    public var tickMarks: Int
 
     public init(_ kind: Kind, size: Size = .regular, isOn: Bool = false, isPressed: Bool = false,
                 isEnabled: Bool = true, isProminent: Bool = false, isDark: Bool = false, isActive: Bool = true,
-                tint: RenderColor? = nil) {
+                tint: RenderColor? = nil, value: Double = 0, tickMarks: Int = 0) {
         self.kind = kind
         self.size = size
         self.isOn = isOn
@@ -270,6 +278,8 @@ public struct RenderControl: Hashable, Sendable {
         self.isDark = isDark
         self.isActive = isActive
         self.tint = tint
+        self.value = value
+        self.tickMarks = tickMarks
     }
 
     /// Whether it shows the accent color, which a tint replaces.
@@ -278,6 +288,8 @@ public struct RenderControl: Hashable, Sendable {
         return switch kind {
         case .pushButton: isProminent
         case .checkbox, .switch: isOn
+        case .slider: true
+        case .stepper: false
         }
     }
 }

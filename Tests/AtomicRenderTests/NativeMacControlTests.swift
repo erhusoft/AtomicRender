@@ -81,6 +81,43 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
         #expect(abs(inactive.b - inactive.r) < 20)
     }
 
+    @Test func aSliderPutsItsKnobAtItsValue() throws {
+        let bar = RenderRect(x: 10, y: 10, width: 180, height: 20)
+        func image(_ control: RenderControl) throws -> CGImage {
+            try renderer.image(.init(commands: [.control(control, in: bar)]), width: 200, height: 40)
+        }
+        /// The row of the bar, where the fill before the knob is most colored, and its colored columns.
+        func fill(_ image: CGImage) throws -> (row: Int, columns: [Int], color: (r: Int, g: Int, b: Int, a: Int)) {
+            var best = (row: 0, columns: [Int]())
+            for y in 10..<30 {
+                let colored = try (10..<190).filter { x in
+                    let p = try pixel(image, x, y)
+                    return p.a > 200 && (abs(p.r - p.b) > 60 || abs(p.g - p.b) > 60)
+                }
+                if colored.count > best.columns.count { best = (y, colored) }
+            }
+            return (best.row, best.columns, try pixel(image, best.columns.first ?? 0, best.row))
+        }
+        let low = try fill(image(RenderControl(.slider, value: 0.2)))
+        let high = try fill(image(RenderControl(.slider, value: 0.8)))
+        // The fill runs from the start of the bar to the knob, which is a knob's width less than the bar.
+        #expect((low.columns.first ?? 99) <= 13)
+        #expect(abs(Double(low.columns.last ?? 0) - (10 + 0.2 * 180)) < 24)
+        #expect(abs(Double(high.columns.last ?? 0) - (10 + 0.8 * 180)) < 24)
+        #expect(abs(low.row - 20) <= 3)
+        #expect(high.color.b > high.color.r + 60)
+        let tinted = try fill(image(RenderControl(.slider, tint: RenderColor(red: 1, green: 0, blue: 0), value: 0.8)))
+        #expect(tinted.color.r > tinted.color.b + 60)
+    }
+
+    @Test func aStepperFillsItsRectangle() throws {
+        let box = RenderRect(x: 10, y: 10, width: 13, height: 20)
+        let image = try renderer.image(.init(commands: [.control(RenderControl(.stepper), in: box)]), width: 40, height: 40)
+        let ink = try #require(try inked(image))
+        #expect(abs(ink.columns.lowerBound - 10) <= 1 && abs(ink.columns.upperBound - 22) <= 1)
+        #expect(abs(ink.rows.lowerBound - 10) <= 1 && abs(ink.rows.upperBound - 29) <= 2)
+    }
+
     @Test func aTintTakesThePlaceOfTheAccent() throws {
         let track = RenderRect(x: 10, y: 10, width: 38, height: 22)
         let red = RenderColor(red: 1, green: 0, blue: 0)
