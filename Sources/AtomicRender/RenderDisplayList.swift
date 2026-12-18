@@ -169,6 +169,8 @@ public enum RenderCommand: Equatable, Sendable {
     case fill(RenderPath, paint: RenderPaint, rule: RenderFillRule = .nonZero)
     case stroke(RenderPath, paint: RenderPaint, style: RenderStroke)
     case text(RenderText, in: RenderRect)
+    /// The bezel of a native control, filling the rectangle as the platform's own control of that size would.
+    case control(RenderControl, in: RenderRect)
     case image(RenderImage, in: RenderRect)
     case save
     case restore
@@ -224,4 +226,35 @@ public enum RenderError: Error, Equatable {
     case imageUnavailable
     case invalidBitmapSize
     case bitmapCreationFailed
+}
+
+/// The bezel of a native control: the platform draws it, so that it looks as its own controls do. Labels are drawn apart.
+public struct RenderControl: Hashable, Sendable {
+    public enum Kind: Hashable, Sendable {
+        /// A rounded push button.
+        case pushButton
+    }
+
+    public enum Size: Hashable, Sendable {
+        case mini, small, regular, large
+    }
+
+    public var kind: Kind
+    public var size: Size
+    public var isPressed: Bool
+    public var isEnabled: Bool
+    /// Whether it is in the accent color, as the default button of a window is.
+    public var isProminent: Bool
+    /// Whether it is drawn for the dark appearance.
+    public var isDark: Bool
+
+    public init(_ kind: Kind, size: Size = .regular, isPressed: Bool = false, isEnabled: Bool = true,
+                isProminent: Bool = false, isDark: Bool = false) {
+        self.kind = kind
+        self.size = size
+        self.isPressed = isPressed
+        self.isEnabled = isEnabled
+        self.isProminent = isProminent
+        self.isDark = isDark
+    }
 }

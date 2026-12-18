@@ -105,6 +105,7 @@ import ImageIO
                 catch { context.restoreGState(); throw error }
                 context.restoreGState()
             case let .text(text, rect): draw(text, in: rect, context: context)
+            case let .control(control, rect): draw(control, in: rect, context: context)
             case let .image(image, rect):
                 guard let native = imageResolver?(image.source) ?? resolve(image.source, size: rect, in: context) else {
                     missingImage = true
@@ -411,6 +412,32 @@ import ImageIO
         return gradient
     }
 
+    /// Draws the bezel of `control` with AppKit's own cell, in the appearance it asks for.
+    private func draw(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let appearance = NSAppearance(named: control.isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
+        let graphics = NSGraphicsContext(cgContext: context, flipped: true)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = graphics
+        defer { NSGraphicsContext.restoreGraphicsState() }
+        appearance.performAsCurrentDrawingAppearance {
+            switch control.kind {
+            case .pushButton:
+                let cell = NSButtonCell(textCell: "")
+                cell.bezelStyle = .push
+                cell.controlSize = control.size.appKit
+                cell.isEnabled = control.isEnabled
+                cell.isHighlighted = control.isPressed
+                if control.isProminent { cell.keyEquivalent = "\r" }
+                // The cell keeps margins around its bezel: the rectangle is where the bezel itself goes.
+                let margins = control.size.pushButtonMargins
+                let frame = NSRect(x: rect.x - margins.horizontal, y: rect.y + margins.top,
+                                   width: rect.width + 2 * margins.horizontal, height: rect.height)
+                cell.drawBezel(withFrame: frame, in: FlippedControlView.shared)
+            }
+        }
+    }
+
     private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return }
         let color = textColorResolver(text.color).cgColor
@@ -521,3 +548,30 @@ private extension RenderBlendMode {
     }
 }
 #endif
+
+/// The view AppKit cells are drawn for: flipped, as the renderer's drawing is.
+private final class FlippedControlView: NSView {
+    @MainActor static let shared = FlippedControlView(frame: .zero)
+    override var isFlipped: Bool { true }
+}
+
+extension RenderControl.Size {
+    var appKit: NSControl.ControlSize {
+        switch self {
+        case .mini: .mini
+        case .small: .small
+        case .regular: .regular
+        case .large: .large
+        }
+    }
+
+    /// How far a push button cell draws its bezel inside the frame it is given.
+    var pushButtonMargins: (horizontal: Double, top: Double) {
+        switch self {
+        case .mini: (2, 1)
+        case .small: (6, 2)
+        case .regular: (7, 1)
+        case .large: (6, 0)
+        }
+    }
+}
