@@ -519,6 +519,12 @@ import ImageIO
                 // A text field bezel is drawn by hand: a real NSTextField leaves only its shadow outside an on screen
                 // window, and SwiftUI sizes its fields tighter than the AppKit intrinsic metrics anyway.
                 drawTextField(control, in: rect, context: context)
+            case .segmentedPicker:
+                // The segmented picker of macOS 15 is drawn by SwiftUI itself, not by a control of AppKit, so its
+                // track, raised segment and separators are drawn by hand from what the shots show.
+                drawSegmentedPicker(control, in: rect, context: context)
+            case .popupButton:
+                drawPopupButton(control, in: rect, context: context)
             }
         }
         if let tint = control.tint, control.showsAccent, control.kind == .checkbox || control.kind == .switch {
@@ -590,6 +596,106 @@ import ImageIO
         }
     }
 
+    /// Draws the track of a segmented picker as macOS 15 lays it out: a translucent rounded track, the selected
+    /// segment raised over its own bounds, and separators only between it and its neighbors. The segment widths come
+    /// in points, and the two point wide separators are drawn inside what is left around them.
+    private func drawSegmentedPicker(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
+        let x = rect.x, y = rect.y, w = rect.width, h = rect.height
+        let dark = control.isDark
+        func shade(_ value: Double, alpha: Double = 1) -> CGColor {
+            CGColor(srgbRed: value / 255, green: value / 255, blue: value / 255, alpha: alpha)
+        }
+        func fill(_ x: Double, _ y: Double, _ width: Double, _ height: Double, _ color: CGColor) {
+            context.setFillColor(color)
+            context.fill(CGRect(x: x, y: y, width: width, height: height))
+        }
+        // The track: a translucent fill inside a translucent border.
+        let track = CGPath(roundedRect: CGRect(x: x + 0.5, y: y + 0.5, width: w - 1, height: h - 1),
+                           cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
+        context.addPath(track)
+        context.setFillColor(shade(dark ? 255 : 0, alpha: dark ? 0.05 : 0.055))
+        context.fillPath()
+        context.addPath(track)
+        context.setStrokeColor(shade(dark ? 255 : 0, alpha: dark ? 0.8 : 0.09))
+        context.setLineWidth(1)
+        context.strokePath()
+
+        // The segments, from the inside of the track; the widths are scaled to what is left.
+        let count = max(1, control.segments)
+        let widths = control.segmentWidths.isEmpty
+            ? Array(repeating: (w - 4.0) / Double(count), count: count) : control.segmentWidths
+        let scale = (w - 4.0) / max(0.001, widths.reduce(0, +))
+        let selected = min(max(0, control.selectedSegment), count - 1)
+        var cursor = x + 2
+        let top = y + 1, bottom = h - 2
+        for index in 0..<count {
+            let width = widths[index] * scale
+            if index == selected {
+                // The separators that flank the raised segment: the dark column against the neighbor, the
+                // light one against the raised segment.
+                if index > 0 {
+                    fill(cursor, top, 1, bottom, shade(0, alpha: dark ? 0.085 : 0.04))
+                    cursor += 2
+                }
+                // The raised segment: white over the light track; in the dark appearance a lighter
+                // translucent fill that keeps the segment dark enough for its white title.
+                fill(cursor, top, width, bottom, shade(255, alpha: dark ? 0.26 : 1))
+                cursor += width
+                if index < count - 1 {
+                    fill(cursor, top, 1, bottom, shade(0, alpha: dark ? 0.085 : 0.04))
+                    cursor += 2
+                }
+            } else {
+                cursor += width
+            }
+        }
+    }
+
+    /// Draws the bezel of a pop up button: a white sunken field with its double chevron near the right edge.
+    private func drawPopupButton(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
+        let x = rect.x, y = rect.y, w = rect.width, h = rect.height
+        let dark = control.isDark
+        func shade(_ value: Double, alpha: Double = 1) -> CGColor {
+            CGColor(srgbRed: value / 255, green: value / 255, blue: value / 255, alpha: alpha)
+        }
+        func fill(_ x: Double, _ y: Double, _ width: Double, _ height: Double, _ color: CGColor) {
+            context.setFillColor(color)
+            context.fill(CGRect(x: x, y: y, width: width, height: height))
+        }
+        // The white inside inside a rounded border, softer at the top and dark along the bottom, as a
+        // sunken field.
+        let bezel = CGPath(roundedRect: CGRect(x: x + 0.5, y: y + 0.5, width: w - 1, height: h - 1),
+                           cornerWidth: 4, cornerHeight: 4, transform: nil)
+        context.addPath(bezel)
+        context.setFillColor(shade(255, alpha: dark ? 0.26 : 1))
+        context.fillPath()
+        context.addPath(bezel)
+        context.setStrokeColor(shade(dark ? 255 : 0, alpha: dark ? 0.3 : 0.09))
+        context.setLineWidth(1)
+        context.strokePath()
+        fill(x + 4, y + h - 1, w - 8, 1, shade(0, alpha: dark ? 0.18 : 0.17))
+        // A soft shadow under the bezel.
+        fill(x + 2.5, y + h, w - 5, 1, shade(0, alpha: 0.03))
+        // The double chevron, centered in what is left at the right.
+        let chevronWidth = 8.0, chevronHeight = 12.0
+        let chevronX = x + w - 5 - chevronWidth
+        let chevronY = y + (h - chevronHeight) / 2
+        let color = shade(dark ? 255 : 0, alpha: dark ? 0.8 : 0.85)
+        let path = CGMutablePath()
+        path.move(to: CGPoint(x: chevronX, y: chevronY + 5))
+        path.addLine(to: CGPoint(x: chevronX + 4, y: chevronY))
+        path.addLine(to: CGPoint(x: chevronX + 8, y: chevronY + 5))
+        path.move(to: CGPoint(x: chevronX, y: chevronY + 7))
+        path.addLine(to: CGPoint(x: chevronX + 4, y: chevronY + 12))
+        path.addLine(to: CGPoint(x: chevronX + 8, y: chevronY + 7))
+        context.addPath(path)
+        context.setStrokeColor(color)
+        context.setLineWidth(1.4)
+        context.setLineJoin(.round)
+        context.setLineCap(.round)
+        context.strokePath()
+    }
+
     /// AppKit draws controls in the system accent color only. A tint takes its place: over the part in the accent, the
     /// hue and saturation of the tint replace those of the drawing, which keeps its lightness, so white stays white.
     private func recolor(_ control: RenderControl, in rect: RenderRect, with tint: RenderColor, context: CGContext) {
@@ -598,7 +704,7 @@ import ImageIO
         case .pushButton, .slider, .stepper: 5
         case .checkbox: min(rect.width, rect.height) * 0.22
         case .switch: min(rect.width, rect.height) / 2
-        case .textField, .textFieldRounded: 5
+        case .textField, .textFieldRounded, .segmentedPicker, .popupButton: 5
         }
         let shape = control.kind == .switch ? bounds.offsetBy(dx: 0, dy: 1) : bounds
         context.saveGState()

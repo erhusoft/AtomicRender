@@ -245,6 +245,10 @@ public struct RenderControl: Hashable, Sendable {
         case textField
         /// The rounded bezel of a line text field in the rounded border style, without its text.
         case textFieldRounded
+        /// The track of a segmented picker, with the selected segment raised and the separators beside it.
+        case segmentedPicker
+        /// The sunken bezel of a pop up button, with its double chevron at the right.
+        case popupButton
     }
 
     public enum Size: Hashable, Sendable {
@@ -269,10 +273,17 @@ public struct RenderControl: Hashable, Sendable {
     public var value: Double
     /// How many tick marks a slider has, which its knob stops on; none without.
     public var tickMarks: Int
+    /// How many segments a segmented picker has.
+    public var segments: Int
+    /// Which of a segmented picker's segments is selected, from zero.
+    public var selectedSegment: Int
+    /// The width of every segment of a segmented picker, in points, filling its inside.
+    public var segmentWidths: [Double]
 
     public init(_ kind: Kind, size: Size = .regular, isOn: Bool = false, isPressed: Bool = false,
                 isEnabled: Bool = true, isProminent: Bool = false, isDark: Bool = false, isActive: Bool = true,
-                tint: RenderColor? = nil, value: Double = 0, tickMarks: Int = 0) {
+                tint: RenderColor? = nil, value: Double = 0, tickMarks: Int = 0,
+                segments: Int = 1, selectedSegment: Int = 0, segmentWidths: [Double] = []) {
         self.kind = kind
         self.size = size
         self.isOn = isOn
@@ -284,6 +295,9 @@ public struct RenderControl: Hashable, Sendable {
         self.tint = tint
         self.value = value
         self.tickMarks = tickMarks
+        self.segments = segments
+        self.selectedSegment = selectedSegment
+        self.segmentWidths = segmentWidths
     }
 
     /// Whether it shows the accent color, which a tint replaces.
@@ -293,7 +307,7 @@ public struct RenderControl: Hashable, Sendable {
         case .pushButton: isProminent
         case .checkbox, .switch: isOn
         case .slider: true
-        case .stepper, .textField, .textFieldRounded: false
+        case .stepper, .textField, .textFieldRounded, .segmentedPicker, .popupButton: false
         }
     }
 }
