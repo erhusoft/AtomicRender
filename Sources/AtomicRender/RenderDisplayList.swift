@@ -241,6 +241,10 @@ public struct RenderControl: Hashable, Sendable {
         case slider
         /// The pair of arrows of a stepper.
         case stepper
+        /// The sunken bezel of a line text field, without its text.
+        case textField
+        /// The rounded bezel of a line text field in the rounded border style, without its text.
+        case textFieldRounded
     }
 
     public enum Size: Hashable, Sendable {
@@ -289,7 +293,7 @@ public struct RenderControl: Hashable, Sendable {
         case .pushButton: isProminent
         case .checkbox, .switch: isOn
         case .slider: true
-        case .stepper: false
+        case .stepper, .textField, .textFieldRounded: false
         }
     }
 }

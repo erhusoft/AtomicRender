@@ -515,10 +515,78 @@ import ImageIO
                 context.translateBy(x: rect.x, y: rect.y + 1)
                 toggle.displayIgnoringOpacity(toggle.bounds, in: graphics)
                 context.restoreGState()
+            case .textField, .textFieldRounded:
+                // A text field bezel is drawn by hand: a real NSTextField leaves only its shadow outside an on screen
+                // window, and SwiftUI sizes its fields tighter than the AppKit intrinsic metrics anyway.
+                drawTextField(control, in: rect, context: context)
             }
         }
         if let tint = control.tint, control.showsAccent, control.kind == .checkbox || control.kind == .switch {
             recolor(control, in: rect, with: tint, context: context)
+        }
+    }
+
+    /// Draws the bezel of a line text field with the colors measured from SwiftUI on the Mac. A real NSTextField leaves
+    /// only its shadow outside an on screen window, so the bezel is drawn by hand: in the light appearance a white field
+    /// sunk in a one point border, darker at the bottom; in the dark one a flat translucent field with a shadow at the
+    /// top and a lighter bottom edge.
+    private func drawTextField(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
+        let x = rect.x, y = rect.y, w = rect.width, h = rect.height
+        func shade(_ value: Double, alpha: Double = 1) -> CGColor {
+            CGColor(srgbRed: value / 255, green: value / 255, blue: value / 255, alpha: alpha)
+        }
+        func fill(_ x: Double, _ y: Double, _ width: Double, _ height: Double, _ color: CGColor) {
+            context.setFillColor(color)
+            context.fill(CGRect(x: x, y: y, width: width, height: height))
+        }
+        if control.isDark {
+            fill(x, y, w, h, shade(255, alpha: 0.05))
+            for (row, alpha) in [(0.0, 0.08), (1.0, 0.055), (2.0, 0.013)] {
+                fill(x, y + row, w, 1, shade(0, alpha: alpha))
+            }
+            fill(x, y, 1, h, shade(0, alpha: 0.013))
+            fill(x + w - 1, y, 1, h, shade(0, alpha: 0.013))
+            fill(x, y + h - 1, w, 1, shade(255, alpha: 0.22))
+        } else if control.kind == .textFieldRounded {
+            // A white field with rounded corners inside a soft border: exact rows and columns, with the
+            // antialiasing of its corners from four arcs of the border.
+            context.setFillColor(shade(control.isEnabled ? 255 : 246))
+            context.fill(CGRect(x: x + 1, y: y + 1, width: w - 2, height: h - 2))
+            let radius = 4.0
+            let border = control.isEnabled ? 0.0805 : 0.021
+            let corners = [(x + radius + 0.5, y + radius + 0.5, Double.pi, 1.5 * Double.pi),
+                           (x + w - radius - 0.5, y + radius + 0.5, 1.5 * Double.pi, 2 * Double.pi),
+                           (x + w - radius - 0.5, y + h - radius - 0.5, 0.0, 0.5 * Double.pi),
+                           (x + radius + 0.5, y + h - radius - 0.5, 0.5 * Double.pi, Double.pi)]
+            for (centerX, centerY, start, end) in corners {
+                let path = CGMutablePath()
+                path.addArc(center: CGPoint(x: centerX, y: centerY), radius: radius,
+                            startAngle: start, endAngle: end, clockwise: false)
+                context.addPath(path)
+                context.setStrokeColor(shade(0, alpha: border))
+                context.setLineWidth(1)
+                context.strokePath()
+            }
+            fill(x + 5, y, w - 10, 1, shade(0, alpha: border))
+            fill(x + 3, y + h - 1, w - 6, 1, shade(0, alpha: control.isEnabled ? 0.2373 : 0.106))
+            fill(x, y + 5, 1, h - 10, shade(0, alpha: border))
+            fill(x + w - 1, y + 5, 1, h - 10, shade(0, alpha: border))
+        } else {
+            // The border is translucent black: over the window background it reads 217, and it takes the hue of
+            // whatever is behind the field.
+            let border: Double = control.isEnabled ? 0.0805 : 0.021
+            let bottom: Double = control.isEnabled ? 0.2373 : 0.106
+            fill(x + 1, y + 1, w - 2, h - 2, shade(control.isEnabled ? 255 : 246))
+            fill(x + 1, y, w - 2, 1, shade(0, alpha: border))
+            fill(x + 1, y + h - 1, w - 2, 1, shade(0, alpha: bottom))
+            fill(x, y + 1, 1, h - 2, shade(0, alpha: border))
+            fill(x + w - 1, y + 1, 1, h - 2, shade(0, alpha: border))
+            // The corners are barely rounded: their pixel takes a lighter wash of the border.
+            if control.isEnabled {
+                for corner in [(x, y), (x + w - 1, y), (x, y + h - 1), (x + w - 1, y + h - 1)] {
+                    fill(corner.0, corner.1, 1, 1, shade(0, alpha: 0.047))
+                }
+            }
         }
     }
 
@@ -530,6 +598,7 @@ import ImageIO
         case .pushButton, .slider, .stepper: 5
         case .checkbox: min(rect.width, rect.height) * 0.22
         case .switch: min(rect.width, rect.height) / 2
+        case .textField, .textFieldRounded: 5
         }
         let shape = control.kind == .switch ? bounds.offsetBy(dx: 0, dy: 1) : bounds
         context.saveGState()

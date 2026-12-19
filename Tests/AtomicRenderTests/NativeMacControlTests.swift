@@ -141,5 +141,84 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
         #expect(prominent.b > prominent.r + 60)
         #expect(dark.r < 150)
     }
+
+    /// Draws the field as SwiftUI shows it: on the light window background, dark fields included.
+    private func fieldImage(_ control: RenderControl, width: Double = 180, height: Double = 21) throws -> CGImage {
+        let field = RenderRect(x: 10, y: 10, width: width, height: height)
+        return try renderer.image(.init(commands: [
+            .fill(.rect(RenderRect(x: 0, y: 0, width: 200, height: 44)),
+                  paint: .color(RenderColor(red: 0.925, green: 0.925, blue: 0.925))),
+            .control(control, in: field),
+        ]), width: 200, height: 44)
+    }
+
+    @Test func aTextFieldDrawsASunkenWhiteBezelInItsRectangle() throws {
+        let image = try fieldImage(RenderControl(.textField))
+        // What is around the field stays the window background, so the bezel covers its rectangle exactly.
+        for (x, y) in [(5, 20), (100, 4), (195, 20), (100, 36)] {
+            let outside = try pixel(image, x, y)
+            #expect(abs(outside.r - 236) <= 2, "pixel \(x),\(y) is \(outside)")
+        }
+        // White interior, a light border at the top and sides, and a darker line at the bottom.
+        let interior = try pixel(image, 100, 20)
+        #expect(interior.r > 250 && interior.g > 250 && interior.b > 250)
+        let top = try pixel(image, 100, 10)
+        #expect(abs(top.r - 217) <= 8 && abs(top.g - top.r) <= 4 && abs(top.b - top.r) <= 4)
+        let side = try pixel(image, 10, 20)
+        #expect(abs(side.r - 217) <= 8)
+        let bottom = try pixel(image, 100, 30)
+        #expect(bottom.r < top.r - 20 && abs(bottom.r - 180) <= 10)
+        // The corners are barely rounded: the corner pixel is lighter than the border.
+        let corner = try pixel(image, 10, 10)
+        #expect(corner.r > top.r + 4)
+    }
+
+    @Test func aTextFieldShowsItsDisabledState() throws {
+        let image = try fieldImage(RenderControl(.textField, isEnabled: false))
+        let interior = try pixel(image, 100, 20)
+        #expect(abs(interior.r - 246) <= 6)
+        let top = try pixel(image, 100, 10)
+        #expect(abs(top.r - 231) <= 6)
+        let bottom = try pixel(image, 100, 30)
+        #expect(abs(bottom.r - 211) <= 8 && bottom.r < 225)
+    }
+
+    @Test func aTextFieldDrawsAFlatFieldInTheDarkAppearance() throws {
+        let image = try fieldImage(RenderControl(.textField, isDark: true), height: 19)
+        // The translucent field barely covers, so find the rows where a pixel departs from the background.
+        var firstRow = -1, lastRow = -1
+        for y in 0..<44 {
+            for x in 0..<200 where abs(try pixel(image, x, y).r - 236) > 3 {
+                if firstRow < 0 { firstRow = y }
+                lastRow = y
+            }
+        }
+        // The dark field is shorter than the light one, and fills its rectangle.
+        #expect(abs(firstRow - 10) <= 1 && abs(lastRow - 28) <= 1)
+        // A flat translucent fill a touch lighter than the window background.
+        let interior = try pixel(image, 100, 20)
+        #expect(abs(interior.r - 237) <= 5 && abs(interior.g - interior.r) <= 4)
+        // A shadow darkens the top rows, and the bottom edge stays lighter than the fill.
+        let shadow = try pixel(image, 100, 11)
+        #expect(shadow.r < interior.r - 8)
+        let bottomEdge = try pixel(image, 100, 28)
+        #expect(bottomEdge.r > interior.r + 2)
+    }
+
+    @Test func aRoundedTextFieldDrawsRoundedCorners() throws {
+        let image = try fieldImage(RenderControl(.textFieldRounded), height: 22)
+        // What is around the field stays the window background, so the bezel covers its rectangle exactly.
+        for (x, y) in [(5, 21), (100, 4), (195, 21), (100, 37)] {
+            let outside = try pixel(image, x, y)
+            #expect(abs(outside.r - 236) <= 2, "pixel \(x),\(y) is \(outside)")
+        }
+        // White interior inside a rounded border; the corner stays background, the middle of the border is drawn.
+        let interior = try pixel(image, 100, 21)
+        #expect(interior.r > 250)
+        let top = try pixel(image, 100, 10)
+        #expect(top.r < 225)
+        let corner = try pixel(image, 10, 10)
+        #expect(corner.r > 225)
+    }
 }
 #endif
