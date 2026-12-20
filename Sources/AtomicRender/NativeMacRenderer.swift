@@ -521,12 +521,16 @@ import ImageIO
                 drawTextField(control, in: rect, context: context)
             case .segmentedPicker:
                 let count = max(1, control.segments)
+                let momentary = control.selectedSegment < 0
                 let segmented = NSSegmentedControl(labels: Array(repeating: "", count: count),
-                                                   trackingMode: .selectOne, target: nil, action: nil)
+                                                   trackingMode: momentary ? .momentary : .selectOne,
+                                                   target: nil, action: nil)
                 segmented.segmentStyle = .rounded
                 segmented.controlSize = control.size.appKit
                 segmented.isEnabled = control.isEnabled
-                segmented.selectedSegment = min(max(0, control.selectedSegment), count - 1)
+                if !momentary {
+                    segmented.selectedSegment = min(control.selectedSegment, count - 1)
+                }
                 let margins = control.size.segmentedMargins
                 let targetSum = max(Double(count), rect.width - margins.widthOverhead)
                 let rawWidths = control.segmentWidths.count == count

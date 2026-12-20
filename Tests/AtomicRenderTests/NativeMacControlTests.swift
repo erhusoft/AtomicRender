@@ -328,5 +328,17 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
         let redBadge = try (154...171).flatMap { x in try (12...28).map { y in try pixel(tinted, x, y) } }
         #expect(redBadge.contains { $0.r > $0.b + 60 }, "tinted pull-down badge should show red")
     }
+
+    @Test func aMomentarySegmentedControlDrawsUnifiedWhiteSegmentsWithSeparator() throws {
+        let image = try pickerImage(
+            RenderControl(.segmentedPicker, size: .regular, segments: 2, selectedSegment: -1),
+            width: 160, height: 22
+        )
+        let left = try pixel(image, 55, 20)
+        let right = try pixel(image, 135, 20)
+        #expect(left.r > 245 && right.r > 245, "both momentary segments should be raised white: \(left), \(right)")
+        let middle = try (86...98).map { x in try pixel(image, x, 20) }
+        #expect(middle.contains { $0.r < 240 }, "vertical divider missing between momentary segments: \(middle)")
+    }
 }
 #endif
