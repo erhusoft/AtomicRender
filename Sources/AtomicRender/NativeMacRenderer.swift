@@ -495,6 +495,7 @@ import ImageIO
             case .stepper:
                 // A stepper draws through its view, at its own size, which fills the rectangle.
                 let stepper = NSStepper(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height))
+                stepper.appearance = appearance
                 stepper.controlSize = control.size.appKit
                 stepper.isEnabled = control.isEnabled
                 view.addSubview(stepper)
