@@ -309,5 +309,24 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
         #expect(lightInside.r > 250 && darkInside.r < lightInside.r - 8,
                 "dark inside \(darkInside) should differ from light \(lightInside)")
     }
+
+    @Test func aPullDownButtonDrawsBezelAndActiveAccentBadge() throws {
+        let inactive = try pickerImage(RenderControl(.pullDownButton, isActive: false), width: 160, height: 20)
+        let inside = try pixel(inactive, 90, 20)
+        #expect(inside.r > 250)
+        let chevron = try (154...171).flatMap { x in try (12...28).map { y in try pixel(inactive, x, y) } }
+        #expect(chevron.contains { $0.r < 140 }, "no dark pull-down chevron pixels")
+
+        let active = try pickerImage(RenderControl(.pullDownButton, isActive: true), width: 160, height: 20)
+        let badge = try (154...171).flatMap { x in try (12...28).map { y in try pixel(active, x, y) } }
+        #expect(badge.contains { $0.b > $0.r + 60 }, "active pull-down badge should show accent blue")
+
+        let tinted = try pickerImage(
+            RenderControl(.pullDownButton, isActive: true, tint: RenderColor(red: 1, green: 0.2, blue: 0.2, alpha: 1)),
+            width: 160, height: 20
+        )
+        let redBadge = try (154...171).flatMap { x in try (12...28).map { y in try pixel(tinted, x, y) } }
+        #expect(redBadge.contains { $0.r > $0.b + 60 }, "tinted pull-down badge should show red")
+    }
 }
 #endif

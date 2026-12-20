@@ -543,14 +543,15 @@ import ImageIO
                 view.addSubview(segmented)
                 defer { segmented.removeFromSuperview() }
                 cell.draw(withFrame: frame, in: view)
-            case .popupButton:
-                let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height), pullsDown: false)
+            case .popupButton, .pullDownButton:
+                let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height),
+                                          pullsDown: control.kind == .pullDownButton)
                 popup.controlSize = control.size.appKit
                 popup.isEnabled = control.isEnabled
                 popup.addItem(withTitle: "")
                 guard let cell = popup.cell as? NSPopUpButtonCell else { return }
                 cell.isHighlighted = control.isPressed
-                let margins = control.size.popupMargins
+                let margins = control.kind == .pullDownButton ? control.size.pullDownMargins : control.size.popupMargins
                 let frame = NSRect(x: rect.x - margins.left, y: rect.y + margins.top,
                                    width: rect.width + margins.left + margins.right, height: rect.height)
                 view.addSubview(popup)
@@ -559,7 +560,7 @@ import ImageIO
             }
         }
         if let tint = control.tint, control.showsAccent,
-           control.kind == .checkbox || control.kind == .switch || control.kind == .popupButton {
+           control.kind == .checkbox || control.kind == .switch || control.kind == .popupButton || control.kind == .pullDownButton {
             recolor(control, in: rect, with: tint, context: context)
         }
     }
@@ -644,7 +645,7 @@ import ImageIO
         case .switch:
             shape = bounds.offsetBy(dx: 0, dy: 1)
             radius = min(rect.width, rect.height) / 2
-        case .popupButton:
+        case .popupButton, .pullDownButton:
             // Only the chevron badge at the trailing edge carries the accent color.
             let badge = min(rect.width, rect.height)
             shape = CGRect(x: bounds.maxX - badge, y: bounds.minY, width: badge, height: bounds.height)
@@ -833,6 +834,16 @@ extension RenderControl.Size {
         case .small: (3, 3, 1)
         case .regular: (2, 2, 2)
         case .large: (4, 4, 0)
+        }
+    }
+
+    /// How far a pull-down `NSPopUpButtonCell` insets its bezel inside the frame it is given.
+    var pullDownMargins: (left: Double, right: Double, top: Double) {
+        switch self {
+        case .mini: (2, 3, 2)
+        case .small: (3, 4, 1)
+        case .regular: (3, 4, 2)
+        case .large: (4, 5, 0)
         }
     }
 

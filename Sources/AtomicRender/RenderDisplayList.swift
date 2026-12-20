@@ -249,6 +249,8 @@ public struct RenderControl: Hashable, Sendable {
         case segmentedPicker
         /// The sunken bezel of a pop up button, with its double chevron at the right.
         case popupButton
+        /// The bezel of a pull down menu button, with its downward chevron at the right.
+        case pullDownButton
     }
 
     public enum Size: Hashable, Sendable {
@@ -306,7 +308,7 @@ public struct RenderControl: Hashable, Sendable {
         return switch kind {
         case .pushButton: isProminent
         case .checkbox, .switch: isOn
-        case .slider, .popupButton: true
+        case .slider, .popupButton, .pullDownButton: true
         case .stepper, .textField, .textFieldRounded, .segmentedPicker: false
         }
     }
