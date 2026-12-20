@@ -221,6 +221,15 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
         #expect(corner.r > 225)
     }
 
+    @Test func aDarkRoundedTextFieldLeavesItsOuterCornersBackground() throws {
+        let image = try fieldImage(RenderControl(.textFieldRounded, isDark: true), height: 20)
+        let background = try pixel(image, 4, 4)
+        let corner = try pixel(image, 10, 10)
+        let interior = try pixel(image, 100, 20)
+        #expect(abs(Int(corner.r) - Int(background.r)) <= 2)
+        #expect(interior.r > background.r)
+    }
+
     /// Draws a segmented picker of 157 points wide, with three segments, the middle one selected.
     private func pickerImage(_ control: RenderControl, width: Double = 157, height: Double = 22,
                              dark: Bool = false) throws -> CGImage {

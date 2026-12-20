@@ -673,7 +673,27 @@ import ImageIO
             context.setFillColor(color)
             context.fill(CGRect(x: x, y: y, width: width, height: height))
         }
-        if control.isDark {
+        if control.isDark && control.kind == .textFieldRounded {
+            let radius = min(5.0, min(w, h) / 2)
+            let outer = CGRect(x: x, y: y, width: w, height: h)
+            let fillPath = CGPath(roundedRect: outer, cornerWidth: radius, cornerHeight: radius, transform: nil)
+            context.saveGState()
+            context.addPath(fillPath)
+            context.clip()
+            context.setFillColor(shade(255, alpha: control.isEnabled ? 0.065 : 0.035))
+            context.fill(outer)
+            for (row, alpha) in [(0.0, 0.10), (1.0, 0.055), (2.0, 0.015)] {
+                fill(x, y + row, w, 1, shade(0, alpha: alpha))
+            }
+            context.restoreGState()
+            let strokeRect = outer.insetBy(dx: 0.5, dy: 0.5)
+            let strokeRadius = max(0, radius - 0.5)
+            let strokePath = CGPath(roundedRect: strokeRect, cornerWidth: strokeRadius, cornerHeight: strokeRadius, transform: nil)
+            context.addPath(strokePath)
+            context.setStrokeColor(shade(255, alpha: control.isEnabled ? 0.20 : 0.10))
+            context.setLineWidth(1)
+            context.strokePath()
+        } else if control.isDark {
             fill(x, y, w, h, shade(255, alpha: 0.05))
             for (row, alpha) in [(0.0, 0.08), (1.0, 0.055), (2.0, 0.013)] {
                 fill(x, y + row, w, 1, shade(0, alpha: alpha))
