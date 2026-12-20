@@ -520,14 +520,46 @@ import ImageIO
                 // window, and SwiftUI sizes its fields tighter than the AppKit intrinsic metrics anyway.
                 drawTextField(control, in: rect, context: context)
             case .segmentedPicker:
-                // The segmented picker of macOS 15 is drawn by SwiftUI itself, not by a control of AppKit, so its
-                // track, raised segment and separators are drawn by hand from what the shots show.
-                drawSegmentedPicker(control, in: rect, context: context)
+                let count = max(1, control.segments)
+                let segmented = NSSegmentedControl(labels: Array(repeating: "", count: count),
+                                                   trackingMode: .selectOne, target: nil, action: nil)
+                segmented.segmentStyle = .rounded
+                segmented.controlSize = control.size.appKit
+                segmented.isEnabled = control.isEnabled
+                segmented.selectedSegment = min(max(0, control.selectedSegment), count - 1)
+                let margins = control.size.segmentedMargins
+                let targetSum = max(Double(count), rect.width - margins.widthOverhead)
+                let rawWidths = control.segmentWidths.count == count
+                    ? control.segmentWidths
+                    : Array(repeating: targetSum / Double(count), count: count)
+                let rawSum = max(0.001, rawWidths.reduce(0, +))
+                let scale = targetSum / rawSum
+                for index in 0..<count {
+                    segmented.setWidth(max(1, rawWidths[index] * scale), forSegment: index)
+                }
+                guard let cell = segmented.cell as? NSSegmentedCell else { return }
+                let frame = NSRect(x: rect.x - margins.left, y: rect.y + margins.top,
+                                   width: rect.width + margins.left * 2, height: rect.height)
+                view.addSubview(segmented)
+                defer { segmented.removeFromSuperview() }
+                cell.draw(withFrame: frame, in: view)
             case .popupButton:
-                drawPopupButton(control, in: rect, context: context)
+                let popup = NSPopUpButton(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height), pullsDown: false)
+                popup.controlSize = control.size.appKit
+                popup.isEnabled = control.isEnabled
+                popup.addItem(withTitle: "")
+                guard let cell = popup.cell as? NSPopUpButtonCell else { return }
+                cell.isHighlighted = control.isPressed
+                let margins = control.size.popupMargins
+                let frame = NSRect(x: rect.x - margins.left, y: rect.y + margins.top,
+                                   width: rect.width + margins.left + margins.right, height: rect.height)
+                view.addSubview(popup)
+                defer { popup.removeFromSuperview() }
+                cell.draw(withFrame: frame, in: view)
             }
         }
-        if let tint = control.tint, control.showsAccent, control.kind == .checkbox || control.kind == .switch {
+        if let tint = control.tint, control.showsAccent,
+           control.kind == .checkbox || control.kind == .switch || control.kind == .popupButton {
             recolor(control, in: rect, with: tint, context: context)
         }
     }
@@ -596,117 +628,28 @@ import ImageIO
         }
     }
 
-    /// Draws the track of a segmented picker as macOS 15 lays it out: a translucent rounded track, the selected
-    /// segment raised over its own bounds, and separators only between it and its neighbors. The segment widths come
-    /// in points, and the two point wide separators are drawn inside what is left around them.
-    private func drawSegmentedPicker(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
-        let x = rect.x, y = rect.y, w = rect.width, h = rect.height
-        let dark = control.isDark
-        func shade(_ value: Double, alpha: Double = 1) -> CGColor {
-            CGColor(srgbRed: value / 255, green: value / 255, blue: value / 255, alpha: alpha)
-        }
-        func fill(_ x: Double, _ y: Double, _ width: Double, _ height: Double, _ color: CGColor) {
-            context.setFillColor(color)
-            context.fill(CGRect(x: x, y: y, width: width, height: height))
-        }
-        // The track: a translucent fill inside a translucent border.
-        let track = CGPath(roundedRect: CGRect(x: x + 0.5, y: y + 0.5, width: w - 1, height: h - 1),
-                           cornerWidth: 4.5, cornerHeight: 4.5, transform: nil)
-        context.addPath(track)
-        context.setFillColor(shade(dark ? 255 : 0, alpha: dark ? 0.05 : 0.055))
-        context.fillPath()
-        context.addPath(track)
-        context.setStrokeColor(shade(dark ? 255 : 0, alpha: dark ? 0.8 : 0.09))
-        context.setLineWidth(1)
-        context.strokePath()
-
-        // The segments, from the inside of the track; the widths are scaled to what is left.
-        let count = max(1, control.segments)
-        let widths = control.segmentWidths.isEmpty
-            ? Array(repeating: (w - 4.0) / Double(count), count: count) : control.segmentWidths
-        let scale = (w - 4.0) / max(0.001, widths.reduce(0, +))
-        let selected = min(max(0, control.selectedSegment), count - 1)
-        var cursor = x + 2
-        let top = y + 1, bottom = h - 2
-        for index in 0..<count {
-            let width = widths[index] * scale
-            if index == selected {
-                // The separators that flank the raised segment: the dark column against the neighbor, the
-                // light one against the raised segment.
-                if index > 0 {
-                    fill(cursor, top, 1, bottom, shade(0, alpha: dark ? 0.085 : 0.04))
-                    cursor += 2
-                }
-                // The raised segment: white over the light track; in the dark appearance a lighter
-                // translucent fill that keeps the segment dark enough for its white title.
-                fill(cursor, top, width, bottom, shade(255, alpha: dark ? 0.26 : 1))
-                cursor += width
-                if index < count - 1 {
-                    fill(cursor, top, 1, bottom, shade(0, alpha: dark ? 0.085 : 0.04))
-                    cursor += 2
-                }
-            } else {
-                cursor += width
-            }
-        }
-    }
-
-    /// Draws the bezel of a pop up button: a white sunken field with its double chevron near the right edge.
-    private func drawPopupButton(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
-        let x = rect.x, y = rect.y, w = rect.width, h = rect.height
-        let dark = control.isDark
-        func shade(_ value: Double, alpha: Double = 1) -> CGColor {
-            CGColor(srgbRed: value / 255, green: value / 255, blue: value / 255, alpha: alpha)
-        }
-        func fill(_ x: Double, _ y: Double, _ width: Double, _ height: Double, _ color: CGColor) {
-            context.setFillColor(color)
-            context.fill(CGRect(x: x, y: y, width: width, height: height))
-        }
-        // The white inside inside a rounded border, softer at the top and dark along the bottom, as a
-        // sunken field.
-        let bezel = CGPath(roundedRect: CGRect(x: x + 0.5, y: y + 0.5, width: w - 1, height: h - 1),
-                           cornerWidth: 4, cornerHeight: 4, transform: nil)
-        context.addPath(bezel)
-        context.setFillColor(shade(255, alpha: dark ? 0.26 : 1))
-        context.fillPath()
-        context.addPath(bezel)
-        context.setStrokeColor(shade(dark ? 255 : 0, alpha: dark ? 0.3 : 0.09))
-        context.setLineWidth(1)
-        context.strokePath()
-        fill(x + 4, y + h - 1, w - 8, 1, shade(0, alpha: dark ? 0.18 : 0.17))
-        // A soft shadow under the bezel.
-        fill(x + 2.5, y + h, w - 5, 1, shade(0, alpha: 0.03))
-        // The double chevron, centered in what is left at the right.
-        let chevronWidth = 8.0, chevronHeight = 12.0
-        let chevronX = x + w - 5 - chevronWidth
-        let chevronY = y + (h - chevronHeight) / 2
-        let color = shade(dark ? 255 : 0, alpha: dark ? 0.8 : 0.85)
-        let path = CGMutablePath()
-        path.move(to: CGPoint(x: chevronX, y: chevronY + 5))
-        path.addLine(to: CGPoint(x: chevronX + 4, y: chevronY))
-        path.addLine(to: CGPoint(x: chevronX + 8, y: chevronY + 5))
-        path.move(to: CGPoint(x: chevronX, y: chevronY + 7))
-        path.addLine(to: CGPoint(x: chevronX + 4, y: chevronY + 12))
-        path.addLine(to: CGPoint(x: chevronX + 8, y: chevronY + 7))
-        context.addPath(path)
-        context.setStrokeColor(color)
-        context.setLineWidth(1.4)
-        context.setLineJoin(.round)
-        context.setLineCap(.round)
-        context.strokePath()
-    }
-
     /// AppKit draws controls in the system accent color only. A tint takes its place: over the part in the accent, the
     /// hue and saturation of the tint replace those of the drawing, which keeps its lightness, so white stays white.
     private func recolor(_ control: RenderControl, in rect: RenderRect, with tint: RenderColor, context: CGContext) {
         let bounds = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
-        let radius: Double = switch control.kind {
-        case .pushButton, .slider, .stepper: 5
-        case .checkbox: min(rect.width, rect.height) * 0.22
-        case .switch: min(rect.width, rect.height) / 2
-        case .textField, .textFieldRounded, .segmentedPicker, .popupButton: 5
+        let shape: CGRect
+        let radius: Double
+        switch control.kind {
+        case .pushButton, .slider, .stepper, .textField, .textFieldRounded, .segmentedPicker:
+            shape = bounds
+            radius = 5
+        case .checkbox:
+            shape = bounds
+            radius = min(rect.width, rect.height) * 0.22
+        case .switch:
+            shape = bounds.offsetBy(dx: 0, dy: 1)
+            radius = min(rect.width, rect.height) / 2
+        case .popupButton:
+            // Only the chevron badge at the trailing edge carries the accent color.
+            let badge = min(rect.width, rect.height)
+            shape = CGRect(x: bounds.maxX - badge, y: bounds.minY, width: badge, height: bounds.height)
+            radius = 4
         }
-        let shape = control.kind == .switch ? bounds.offsetBy(dx: 0, dy: 1) : bounds
         context.saveGState()
         context.addPath(CGPath(roundedRect: shape, cornerWidth: radius, cornerHeight: radius, transform: nil))
         context.clip()
@@ -880,6 +823,26 @@ extension RenderControl.Size {
         case .small: (6, 2)
         case .regular: (7, 1)
         case .large: (6, 0)
+        }
+    }
+
+    /// How far an `NSPopUpButtonCell` insets its bezel inside the frame it is given.
+    var popupMargins: (left: Double, right: Double, top: Double) {
+        switch self {
+        case .mini: (1, 2, 2)
+        case .small: (3, 3, 1)
+        case .regular: (2, 2, 2)
+        case .large: (4, 4, 0)
+        }
+    }
+
+    /// How far an `NSSegmentedCell` insets its track and adds width overhead beyond the sum of segment widths.
+    var segmentedMargins: (left: Double, top: Double, widthOverhead: Double) {
+        switch self {
+        case .mini: (1, 0, 6)
+        case .small: (2, 0, 4)
+        case .regular: (2, 0, 4)
+        case .large: (5, 0, -2)
         }
     }
 }

@@ -306,8 +306,8 @@ public struct RenderControl: Hashable, Sendable {
         return switch kind {
         case .pushButton: isProminent
         case .checkbox, .switch: isOn
-        case .slider: true
-        case .stepper, .textField, .textFieldRounded, .segmentedPicker, .popupButton: false
+        case .slider, .popupButton: true
+        case .stepper, .textField, .textFieldRounded, .segmentedPicker: false
         }
     }
 }

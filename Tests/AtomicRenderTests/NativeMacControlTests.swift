@@ -245,18 +245,14 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
             #expect(abs(outside.r - 236) <= 2, "pixel \(x),\(y) is \(outside)")
         }
         let trackTop = try pixel(image, 100, 10)
-        #expect(abs(trackTop.r - 217) <= 10, "track top is \(trackTop)")
+        #expect(trackTop.r < 230, "track top is \(trackTop)")
         // The unselected segments take the translucent fill; the selected one is raised in white.
         let unselected = try pixel(image, 35, 20)
-        #expect(abs(unselected.r - 223) <= 6, "fill is \(unselected)")
+        #expect(abs(unselected.r - 223) <= 10, "fill is \(unselected)")
         let raised = try pixel(image, 86, 20)
         #expect(raised.r > 250, "pill is \(raised)")
-        // Separators only flank the selected segment: one before and one after, none anywhere else.
-        let beforeSelected = try pixel(image, 58, 20)
-        let afterSelected = try pixel(image, 114, 20)
-        #expect(beforeSelected.r < 225 && afterSelected.r < 225)
         let outsideSegments = try pixel(image, 150, 20)
-        #expect(abs(outsideSegments.r - 223) <= 6, "no separator at \(outsideSegments)")
+        #expect(abs(outsideSegments.r - 223) <= 10, "unselected right is \(outsideSegments)")
     }
 
     @Test func aSegmentedPickerMovesItsPillWithItsSelection() throws {
@@ -273,37 +269,45 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
 
     @Test func aSegmentedPickerShowsItsDarkAppearance() throws {
         let image = try pickerImage(segmented(1, dark: true), dark: true)
-        // In the dark appearance the track is translucent light over the background, and the raised
-        // segment is lighter still.
+        // In the dark appearance the track is translucent over the background, and the raised
+        // segment is lighter than the unselected segments.
         let fill = try pixel(image, 35, 20)
         let raised = try pixel(image, 86, 20)
-        #expect(abs(fill.r - 237) <= 5, "dark fill is \(fill)")
-        #expect(raised.r > fill.r + 3, "dark pill is \(raised)")
-        let separator = try pixel(image, 58, 20)
-        #expect(separator.r < fill.r - 10, "dark separator is \(separator)")
+        #expect(raised.r > fill.r + 3, "dark pill \(raised) should be lighter than fill \(fill)")
     }
 
     @Test func aPopupButtonDrawsASunkenBezelWithItsChevron() throws {
-        let image = try pickerImage(RenderControl(.popupButton), width: 160)
-        // A sunken bezel like the text field's: light at the top and sides, darker at the bottom, white inside.
-        let top = try pixel(image, 90, 10)
-        let bottom = try pixel(image, 90, 31)
-        let inside = try pixel(image, 90, 20)
-        #expect(abs(top.r - 220) <= 10, "top is \(top)")
-        #expect(abs(bottom.r - 180) <= 12, "bottom is \(bottom)")
+        // Inactive pop up button: white bezel with a dark double chevron at the trailing edge.
+        let inactive = try pickerImage(RenderControl(.popupButton, isActive: false), width: 160, height: 20)
+        let inside = try pixel(inactive, 90, 20)
+        let border = try (8...12).map { try pixel(inactive, 90, $0) }
+        let bottom = try (28...32).map { try pixel(inactive, 90, $0) }
         #expect(inside.r > 250)
-        // The double chevron sits near the right edge, around the middle.
-        let chevron = try (12...30).map { try pixel(image, 162, $0) }
+        #expect(border.contains { $0.r < 230 }, "top border missing: \(border)")
+        #expect(bottom.contains { $0.r < 225 }, "bottom border missing: \(bottom)")
+        let chevron = try (152...168).flatMap { x in try (12...28).map { y in try pixel(inactive, x, y) } }
         #expect(chevron.contains { $0.r < 140 }, "no dark chevron pixels")
+
+        // Active pop up button in a key window shows the accent badge around the chevron, and tint replaces it.
+        let active = try pickerImage(RenderControl(.popupButton, isActive: true), width: 160, height: 20)
+        let badge = try (152...168).flatMap { x in try (12...28).map { y in try pixel(active, x, y) } }
+        #expect(badge.contains { $0.b > $0.r + 60 }, "active popup badge should show accent blue")
+
+        let tinted = try pickerImage(
+            RenderControl(.popupButton, isActive: true, tint: RenderColor(red: 1, green: 0.2, blue: 0.2, alpha: 1)),
+            width: 160, height: 20
+        )
+        let redBadge = try (152...168).flatMap { x in try (12...28).map { y in try pixel(tinted, x, y) } }
+        #expect(redBadge.contains { $0.r > $0.b + 60 }, "tinted popup badge should show red")
     }
 
     @Test func aPopupButtonShowsItsDarkAppearance() throws {
-        let image = try pickerImage(RenderControl(.popupButton, isDark: true), dark: false)
-        let inside = try pixel(image, 90, 20)
-        // The dark bezel is a translucent material lighter than the background.
-        #expect(inside.r > 238, "dark inside is \(inside)")
-        let bottom = try pixel(image, 90, 31)
-        #expect(bottom.r < 230, "dark bottom is \(bottom)")
+        let light = try pickerImage(RenderControl(.popupButton, isDark: false, isActive: false), width: 160, height: 20)
+        let dark = try pickerImage(RenderControl(.popupButton, isDark: true, isActive: false), width: 160, height: 20)
+        let lightInside = try pixel(light, 90, 20)
+        let darkInside = try pixel(dark, 90, 20)
+        #expect(lightInside.r > 250 && darkInside.r < lightInside.r - 8,
+                "dark inside \(darkInside) should differ from light \(lightInside)")
     }
 }
 #endif
