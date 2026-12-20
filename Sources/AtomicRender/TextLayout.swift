@@ -67,33 +67,74 @@ struct RenderTextLayout {
         setter = CTFramesetterCreateWithAttributedString(attributed)
     }
 
+    /// Thread-safe font cache avoiding repeated NSFontDescriptor/NSFontManager lookups per frame.
+    private struct FontKey: Hashable {
+        let name: String?
+        let size: UInt64
+        let weight: UInt64
+        let design: RenderText.Design
+        let isItalic: Bool
+        let monospacedDigit: Bool
+    }
+
+    private final class FontCache: @unchecked Sendable {
+        static let shared = FontCache()
+        private let lock = NSLock()
+        private var storage: [FontKey: NSFont] = [:]
+
+        func font(for key: FontKey, build: () -> NSFont) -> NSFont {
+            lock.lock()
+            if let cached = storage[key] {
+                lock.unlock()
+                return cached
+            }
+            lock.unlock()
+            let created = build()
+            lock.lock()
+            if storage.count >= 256 { storage.removeAll(keepingCapacity: true) }
+            storage[key] = created
+            lock.unlock()
+            return created
+        }
+    }
+
     /// The font of `text`: the named one, or the system font of its weight and design.
     static func font(for text: RenderText) -> NSFont {
         let weight = text.weight ?? (text.isBold ? 700 : 400)
-        var font: NSFont
-        if let name = text.fontName, let named = NSFont(name: name, size: text.fontSize) {
-            font = weight >= 600 ? NSFontManager.shared.convert(named, toHaveTrait: .boldFontMask) : named
-        } else {
-            font = NSFont.systemFont(ofSize: text.fontSize, weight: nsWeight(weight))
-            let design: NSFontDescriptor.SystemDesign? = switch text.design {
-            case .default: nil
-            case .serif: .serif
-            case .rounded: .rounded
-            case .monospaced: .monospaced
+        let key = FontKey(
+            name: text.fontName,
+            size: text.fontSize.bitPattern,
+            weight: weight.bitPattern,
+            design: text.design,
+            isItalic: text.isItalic,
+            monospacedDigit: text.monospacedDigit
+        )
+        return FontCache.shared.font(for: key) {
+            var font: NSFont
+            if let name = text.fontName, let named = NSFont(name: name, size: text.fontSize) {
+                font = weight >= 600 ? NSFontManager.shared.convert(named, toHaveTrait: .boldFontMask) : named
+            } else {
+                font = NSFont.systemFont(ofSize: text.fontSize, weight: nsWeight(weight))
+                let design: NSFontDescriptor.SystemDesign? = switch text.design {
+                case .default: nil
+                case .serif: .serif
+                case .rounded: .rounded
+                case .monospaced: .monospaced
+                }
+                if let design, let descriptor = font.fontDescriptor.withDesign(design) {
+                    font = NSFont(descriptor: descriptor, size: text.fontSize) ?? font
+                }
             }
-            if let design, let descriptor = font.fontDescriptor.withDesign(design) {
+            if text.monospacedDigit {
+                let descriptor = font.fontDescriptor.addingAttributes([.featureSettings: [[
+                    NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
+                    NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector,
+                ]]])
                 font = NSFont(descriptor: descriptor, size: text.fontSize) ?? font
             }
+            if text.isItalic { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
+            return font
         }
-        if text.monospacedDigit {
-            let descriptor = font.fontDescriptor.addingAttributes([.featureSettings: [[
-                NSFontDescriptor.FeatureKey.typeIdentifier: kNumberSpacingType,
-                NSFontDescriptor.FeatureKey.selectorIdentifier: kMonospacedNumbersSelector,
-            ]]])
-            font = NSFont(descriptor: descriptor, size: text.fontSize) ?? font
-        }
-        if text.isItalic { font = NSFontManager.shared.convert(font, toHaveTrait: .italicFontMask) }
-        return font
     }
 
     private static func nsWeight(_ weight: Double) -> NSFont.Weight {
@@ -272,10 +313,39 @@ extension RenderTextLayout {
     }
 }
 
+private struct TextSizeKey: Hashable {
+    let text: RenderText
+    let widthBits: UInt64?
+}
+
+private final class TextSizeCache: @unchecked Sendable {
+    static let shared = TextSizeCache()
+    private let lock = NSLock()
+    private var storage: [TextSizeKey: CGSize] = [:]
+
+    func size(for key: TextSizeKey, compute: () -> CGSize) -> CGSize {
+        lock.lock()
+        if let cached = storage[key] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+        let measured = compute()
+        lock.lock()
+        if storage.count >= 2048 { storage.removeAll(keepingCapacity: true) }
+        storage[key] = measured
+        lock.unlock()
+        return measured
+    }
+}
+
 extension NativeMacRenderer {
     /// The size `text` takes when broken at `width`, or on one line when `width` is nil, as it is drawn.
     nonisolated public static func size(of text: RenderText, width: Double?) -> CGSize {
-        RenderTextLayout.fitted(text, width: width).0.size(width: width)
+        let key = TextSizeKey(text: text, widthBits: width?.bitPattern)
+        return TextSizeCache.shared.size(for: key) {
+            RenderTextLayout.fitted(text, width: width).0.size(width: width)
+        }
     }
 
     /// How `text` is set to fit `width`, with its minimum scale factor and tightening.

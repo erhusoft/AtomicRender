@@ -412,8 +412,83 @@ import ImageIO
         return gradient
     }
 
-    /// Draws `control` with AppKit's own cells and controls, in the appearance and state it asks for.
+    private struct ControlBitmapKey: Hashable {
+        let control: RenderControl
+        let width: Int
+        let height: Int
+        let scale: Int
+    }
+
+    private struct CachedControlBitmap {
+        let image: CGImage
+        let width: Double
+        let height: Double
+    }
+
+    @MainActor private static var controlBitmapCache: [ControlBitmapKey: CachedControlBitmap] = [:]
+    private static let controlCacheMargin = 8.0
+
+    /// Draws `control` with AppKit's own cells and controls, caching the rasterized bitmap by state and size
+    /// so repeated frames avoid allocating and tearing down AppKit views.
     private func draw(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
+        guard rect.width > 0, rect.height > 0 else { return }
+        let ctm = context.ctm
+        let scale = max(1.0, hypot(Double(ctm.a), Double(ctm.b)))
+        let isAxisAligned = abs(ctm.b) < 0.001 && abs(ctm.c) < 0.001
+        let canCache = isAxisAligned && rect.width <= 600 && rect.height <= 200
+
+        if canCache {
+            let key = ControlBitmapKey(
+                control: control,
+                width: Int((rect.width * 4).rounded()),
+                height: Int((rect.height * 4).rounded()),
+                scale: Int((scale * 100).rounded())
+            )
+            let margin = Self.controlCacheMargin
+            let cached: CachedControlBitmap?
+            if let hit = Self.controlBitmapCache[key] {
+                cached = hit
+            } else {
+                let totalW = rect.width + margin * 2
+                let totalH = rect.height + margin * 2
+                let pixelW = max(1, Int(ceil(totalW * scale)))
+                let pixelH = max(1, Int(ceil(totalH * scale)))
+                if let offscreen = CGContext(
+                    data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8, bytesPerRow: 0,
+                    space: CGColorSpaceCreateDeviceRGB(),
+                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+                ) {
+                    offscreen.translateBy(x: 0, y: CGFloat(pixelH))
+                    offscreen.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
+                    drawControlDirect(control, in: RenderRect(x: margin, y: margin, width: rect.width, height: rect.height), context: offscreen)
+                    if let image = offscreen.makeImage() {
+                        let entry = CachedControlBitmap(image: image, width: Double(pixelW) / scale, height: Double(pixelH) / scale)
+                        if Self.controlBitmapCache.count >= 512 {
+                            Self.controlBitmapCache.removeAll(keepingCapacity: true)
+                        }
+                        Self.controlBitmapCache[key] = entry
+                        cached = entry
+                    } else {
+                        cached = nil
+                    }
+                } else {
+                    cached = nil
+                }
+            }
+            if let cached {
+                context.saveGState()
+                context.translateBy(x: rect.x - margin, y: rect.y - margin + cached.height)
+                context.scaleBy(x: 1, y: -1)
+                context.draw(cached.image, in: CGRect(x: 0, y: 0, width: cached.width, height: cached.height))
+                context.restoreGState()
+                return
+            }
+        }
+
+        drawControlDirect(control, in: rect, context: context)
+    }
+
+    private func drawControlDirect(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0 else { return }
         let appearance = NSAppearance(named: control.isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
         let graphics = NSGraphicsContext(cgContext: context, flipped: true)

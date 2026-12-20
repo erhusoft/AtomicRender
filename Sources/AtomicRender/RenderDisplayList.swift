@@ -50,7 +50,7 @@ public struct RenderStroke: Equatable, Sendable {
     }
 }
 
-public struct RenderText: Equatable, Sendable {
+public struct RenderText: Hashable, Sendable {
     public enum Alignment: Equatable, Sendable { case leading, center, trailing }
     public enum Design: Equatable, Sendable { case `default`, serif, rounded, monospaced }
     public enum Truncation: Equatable, Sendable { case head, middle, tail }
