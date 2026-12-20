@@ -587,6 +587,7 @@ import ImageIO
                 stepper.appearance = appearance
                 stepper.controlSize = control.size.appKit
                 stepper.isEnabled = control.isEnabled
+                stepper.cell?.isHighlighted = control.isPressed
                 view.addSubview(stepper)
                 defer { stepper.removeFromSuperview() }
                 context.saveGState()
