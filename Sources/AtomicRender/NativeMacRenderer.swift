@@ -737,8 +737,25 @@ import ImageIO
             shape = bounds
             radius = min(rect.width, rect.height) * 0.22
         case .switch:
-            shape = bounds.offsetBy(dx: 0, dy: 1)
-            radius = min(rect.width, rect.height) / 2
+            // Cover the full switch capsule (including top edge) while excluding the circular knob
+            // so the knob stays neutral white/light-gray instead of picking up the tint color.
+            let capsule = CGPath(roundedRect: bounds, cornerWidth: bounds.height / 2,
+                                 cornerHeight: bounds.height / 2, transform: nil)
+            let knobInset = 1.5
+            let knobDiameter = max(1, bounds.height - knobInset * 2)
+            let knobX = control.isOn ? (bounds.maxX - knobDiameter - knobInset) : (bounds.minX + knobInset)
+            let knobRect = CGRect(x: knobX, y: bounds.minY + knobInset, width: knobDiameter, height: knobDiameter)
+            let mask = CGMutablePath()
+            mask.addPath(capsule)
+            mask.addEllipse(in: knobRect)
+            context.saveGState()
+            context.addPath(mask)
+            context.clip(using: .evenOdd)
+            context.setBlendMode(.color)
+            context.setFillColor(CGColor(srgbRed: tint.red, green: tint.green, blue: tint.blue, alpha: tint.alpha))
+            context.fill(bounds)
+            context.restoreGState()
+            return
         case .popupButton, .pullDownButton:
             // Only the chevron badge at the trailing edge carries the accent color.
             let badge = min(rect.width, rect.height)
