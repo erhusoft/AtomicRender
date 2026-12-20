@@ -104,9 +104,23 @@ import ImageIO
                 do { try draw(paint, in: context) }
                 catch { context.restoreGState(); throw error }
                 context.restoreGState()
-            case let .text(text, rect): draw(text, in: rect, context: context)
-            case let .control(control, rect): draw(control, in: rect, context: context)
+            case let .text(text, rect):
+                let clip = context.boundingBoxOfClipPath
+                if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
+                    continue
+                }
+                draw(text, in: rect, context: context)
+            case let .control(control, rect):
+                let clip = context.boundingBoxOfClipPath
+                if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
+                    continue
+                }
+                draw(control, in: rect, context: context)
             case let .image(image, rect):
+                let clip = context.boundingBoxOfClipPath
+                if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
+                    continue
+                }
                 guard let native = imageResolver?(image.source) ?? resolve(image.source, size: rect, in: context) else {
                     missingImage = true
                     continue
