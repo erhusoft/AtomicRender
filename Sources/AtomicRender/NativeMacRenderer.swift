@@ -740,18 +740,63 @@ import ImageIO
         context.restoreGState()
     }
 
+    private struct TextLayoutCacheKey: Hashable {
+        let text: RenderText
+        let resolvedColor: RenderColor
+        let width: Int
+        let height: Int
+    }
+
+    private struct CachedTextLayout {
+        let layout: RenderTextLayout
+        let width: Double
+    }
+
+    @MainActor private static var textLayoutCache: [TextLayoutCacheKey: CachedTextLayout] = [:]
+
     private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return }
-        let color = textColorResolver(text.color).cgColor
-        var layout = RenderTextLayout(text, color: color, resolve: textColorResolver)
-        // Layout may have measured with rounding of its own. A rectangle of one line therefore never wraps, unless a
-        // limit of one line asks for an ellipsis instead, or the text is to shrink to fit.
-        let fits = text.minimumScaleFactor < 1 || text.allowsTightening
-        var width = rect.width
-        if fits {
-            layout = RenderTextLayout.fitted(text, width: width, color: color).0
-        } else if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
-            width = max(width, ceil(layout.naturalWidth))
+        let resolvedColor = textColorResolver(text.color)
+        let color = resolvedColor.cgColor
+        let layout: RenderTextLayout
+        let width: Double
+        if text.runs.isEmpty {
+            let key = TextLayoutCacheKey(
+                text: text,
+                resolvedColor: resolvedColor,
+                width: Int((rect.width * 4).rounded()),
+                height: Int((rect.height * 4).rounded())
+            )
+            if let cached = Self.textLayoutCache[key] {
+                layout = cached.layout
+                width = cached.width
+            } else {
+                var built = RenderTextLayout(text, color: color, resolve: textColorResolver)
+                let fits = text.minimumScaleFactor < 1 || text.allowsTightening
+                var w = rect.width
+                if fits {
+                    built = RenderTextLayout.fitted(text, width: w, color: color).0
+                } else if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
+                    w = max(w, ceil(built.naturalWidth))
+                }
+                if Self.textLayoutCache.count >= 1024 {
+                    Self.textLayoutCache.removeAll(keepingCapacity: true)
+                }
+                Self.textLayoutCache[key] = CachedTextLayout(layout: built, width: w)
+                layout = built
+                width = w
+            }
+        } else {
+            var built = RenderTextLayout(text, color: color, resolve: textColorResolver)
+            let fits = text.minimumScaleFactor < 1 || text.allowsTightening
+            var w = rect.width
+            if fits {
+                built = RenderTextLayout.fitted(text, width: w, color: color).0
+            } else if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
+                w = max(w, ceil(built.naturalWidth))
+            }
+            layout = built
+            width = w
         }
         context.saveGState()
         context.translateBy(x: rect.x, y: rect.y)
@@ -761,11 +806,26 @@ import ImageIO
         context.restoreGState()
     }
 
+    private struct SymbolCacheKey: Hashable {
+        let name: String
+        let pointSize: UInt64
+        let tint: RenderColor?
+        let mode: RenderSymbolMode
+        let width: Int
+        let height: Int
+        let scaleX: Int
+        let scaleY: Int
+    }
+
+    @MainActor private static var symbolImageCache: [SymbolCacheKey: CGImage] = [:]
+
     /// Resolves images that can be drawn at any size for the pixels `size` covers in `context`.
     private func resolve(_ source: RenderImage.Source, size: RenderRect, in context: CGContext) -> CGImage? {
         let ctm = context.ctm
+        let sx = max(1, hypot(ctm.a, ctm.b))
+        let sy = max(1, hypot(ctm.c, ctm.d))
         let scale = NSAffineTransform()
-        scale.scaleX(by: max(1, hypot(ctm.a, ctm.b)), yBy: max(1, hypot(ctm.c, ctm.d)))
+        scale.scaleX(by: sx, yBy: sy)
         func rasterized(_ image: NSImage?) -> CGImage? {
             var proposed = CGRect(x: 0, y: 0, width: size.width, height: size.height)
             return image?.cgImage(forProposedRect: &proposed, context: nil, hints: [.ctm: scale])
@@ -780,6 +840,20 @@ import ImageIO
             let image = bundle.image(forResource: NSImage.Name(name)) ?? NSImage(named: NSImage.Name(name))
             return rasterized(image)
         case let .systemSymbol(name, pointSize, tint, mode):
+            let resolvedTint = mode == .monochrome ? nil : tint.map(textColorResolver)
+            let key = SymbolCacheKey(
+                name: name,
+                pointSize: pointSize.bitPattern,
+                tint: resolvedTint,
+                mode: mode,
+                width: Int((size.width * 4).rounded()),
+                height: Int((size.height * 4).rounded()),
+                scaleX: Int((sx * 100).rounded()),
+                scaleY: Int((sy * 100).rounded())
+            )
+            if let cached = Self.symbolImageCache[key] {
+                return cached
+            }
             // A monochrome symbol is drawn as a mask in its tint; the other modes carry their colors in the image.
             func nsColor(_ color: RenderColor) -> NSColor {
                 let resolved = textColorResolver(color)
@@ -797,7 +871,12 @@ import ImageIO
             }
             let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
                 .withSymbolConfiguration(configuration)
-            return rasterized(image)
+            guard let cg = rasterized(image) else { return nil }
+            if Self.symbolImageCache.count >= 512 {
+                Self.symbolImageCache.removeAll(keepingCapacity: true)
+            }
+            Self.symbolImageCache[key] = cg
+            return cg
         }
     }
 }

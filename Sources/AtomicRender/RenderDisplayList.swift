@@ -121,7 +121,7 @@ public struct RenderTextRun: Hashable, Sendable {
 }
 
 /// How the layers of a system symbol are colored.
-public enum RenderSymbolMode: Equatable, Sendable {
+public enum RenderSymbolMode: Hashable, Sendable {
     /// Every layer in the tint.
     case monochrome
     /// Each layer in the tint, the less important ones fainter.
