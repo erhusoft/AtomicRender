@@ -980,7 +980,6 @@ private extension RenderBlendMode {
         }
     }
 }
-#endif
 
 /// The views AppKit cells are drawn for: flipped, as the renderer's drawing is.
 private final class ControlCanvas: NSView {
@@ -1068,3 +1067,4 @@ extension RenderControl.Size {
         }
     }
 }
+#endif
