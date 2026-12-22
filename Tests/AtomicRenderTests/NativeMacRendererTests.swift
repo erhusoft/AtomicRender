@@ -29,6 +29,17 @@ import UniformTypeIdentifiers
         return output as Data
     }
 
+    @Test func aSymbolGivenByTheResolverIsPaintedInItsTint() throws {
+        let shape = try NativeMacRenderer().image(RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: 10, height: 20)), paint: .color(.black)),
+        ]), width: 20, height: 20)
+        let symbol = RenderImage(source: .systemSymbol("mine", pointSize: 20, tint: .init(red: 1, green: 0, blue: 0)))
+        let image = try NativeMacRenderer(imageResolver: { _ in shape }).image(
+            RenderDisplayList(commands: [.image(symbol, in: .init(x: 0, y: 0, width: 20, height: 20))]), width: 20, height: 20)
+        #expect(try pixel(image, 4, 10) == [255, 0, 0, 255])
+        #expect(try pixel(image, 16, 10) == [0, 0, 0, 0])
+    }
+
     @Test func nativeSceneDrawsCurvesTextImageGradientAndNestedClips() throws {
         let red = RenderColor(red: 1, green: 0, blue: 0)
         let green = RenderColor(red: 0, green: 1, blue: 0)

@@ -54,6 +54,24 @@ public struct RenderText: Hashable, Sendable {
     public enum Alignment: Equatable, Sendable { case leading, center, trailing }
     public enum Design: Equatable, Sendable { case `default`, serif, rounded, monospaced }
     public enum Truncation: Equatable, Sendable { case head, middle, tail }
+    /// The text styles of the system, whose lines have a height of their own.
+    public enum Style: Equatable, Sendable {
+        case largeTitle, title, title2, title3, headline, subheadline, body, callout, footnote, caption, caption2
+    }
+    /// How a line under or through a text is drawn.
+    public struct LineStyle: Hashable, Sendable {
+        public enum Pattern: Hashable, Sendable { case solid, dot, dash, dashDot, dashDotDot }
+        public var pattern: Pattern
+        /// The color of the line; nil is the text's.
+        public var color: RenderColor?
+
+        public init(pattern: Pattern = .solid, color: RenderColor? = nil) {
+            self.pattern = pattern
+            self.color = color
+        }
+    }
+    /// How far apart the lines of a font are.
+    public enum Leading: Equatable, Sendable { case standard, tight, loose }
     public var string: String
     /// Nil selects the platform's system font; named fonts remain explicit resource references.
     public var fontName: String?
@@ -66,8 +84,20 @@ public struct RenderText: Hashable, Sendable {
     public var weight: Double? = nil
     /// The family of the system font, when no named font is used.
     public var design: Design = .default
+    /// The text style the font is, when it is one of its size.
+    public var style: Style? = nil
+    public var leading: Leading = .standard
+    public var lowercaseSmallCaps = false
+    public var uppercaseSmallCaps = false
     public var isUnderlined = false
     public var isStrikethrough = false
+    /// How the lines under and through the text are drawn, when not solid in its color.
+    public var underlineStyle: LineStyle? = nil
+    public var strikethroughStyle: LineStyle? = nil
+    /// How wide the letters of the system font are: 0 is the standard width, -0.3 compressed and 0.2 expanded.
+    public var width: Double = 0
+    /// The size of the font whose lines the text keeps, when its letters are smaller than those.
+    public var lineFontSize: Double? = nil
     /// Extra space after each character, in points.
     public var kerning: Double = 0
     /// Extra space between lines, in points.
@@ -103,16 +133,36 @@ public struct RenderTextRun: Hashable, Sendable {
     public var fontSize: Double?
     /// The weight from 100 to 900.
     public var weight: Double?
+    public var design: RenderText.Design?
+    /// The text style the part's font is, when it has a size of its own.
+    public var style: RenderText.Style?
+    public var monospacedDigit: Bool?
     public var isItalic: Bool?
     public var color: RenderColor?
     /// A color filled behind the part's letters.
     public var background: RenderColor?
     public var isUnderlined: Bool?
     public var isStrikethrough: Bool?
+    public var underlineStyle: RenderText.LineStyle?
+    public var strikethroughStyle: RenderText.LineStyle?
+    public var width: Double?
     /// Extra space after each character, in points.
     public var kerning: Double?
     /// How far the part's letters are raised above the line, in points.
     public var baselineOffset: Double?
+    /// The image drawn in place of the part, which is a single character.
+    public var image: Image?
+
+    /// An image in a line of text: a symbol sits in the middle of the letters and the others on the line.
+    public struct Image: Hashable, Sendable {
+        public var source: RenderImage.Source
+        /// The size it is drawn at, or its own.
+        public var width: Double?
+        public var height: Double?
+        public init(source: RenderImage.Source, width: Double? = nil, height: Double? = nil) {
+            self.source = source; self.width = width; self.height = height
+        }
+    }
 
     public init(location: Int, length: Int) {
         self.location = location
@@ -133,19 +183,51 @@ public enum RenderSymbolMode: Hashable, Sendable {
 }
 
 public struct RenderImage: Equatable, Sendable {
-    public enum Source: Equatable, Sendable {
+    public enum Source: Hashable, Sendable {
         case encoded(Data)
         case file(URL)
         case named(String, bundlePath: String?)
         case systemSymbol(String, pointSize: Double, tint: RenderColor?, mode: RenderSymbolMode = .monochrome)
+        case bitmap(RenderBitmap)
     }
-    public enum Interpolation: Equatable, Sendable { case nearest, high }
+    public enum Interpolation: Equatable, Sendable { case nearest, low, medium, high }
+    /// How an image larger or smaller than itself fills its rectangle: the edges within the insets keep their thickness.
+    public struct Slices: Equatable, Sendable {
+        public var top, left, bottom, right: Double
+        /// The size the image has of itself, in the units of the rectangle.
+        public var width, height: Double
+        /// Whether the middle repeats instead of stretching.
+        public var tiles: Bool
+        public init(top: Double = 0, left: Double = 0, bottom: Double = 0, right: Double = 0,
+                    width: Double, height: Double, tiles: Bool) {
+            self.top = top; self.left = left; self.bottom = bottom; self.right = right
+            self.width = width; self.height = height; self.tiles = tiles
+        }
+    }
     public var source: Source
     public var interpolation: Interpolation
+    /// The weight of a system symbol, from 100 to 900; nil is the regular one.
+    public var symbolWeight: Double?
+    /// How much of a variable symbol is on, from 0 to 1; nil draws it whole.
+    public var symbolVariableValue: Double?
+    /// The color the image is a stencil for; nil draws its own colors. System symbols have theirs in the source.
+    public var tint: RenderColor?
+    /// The parts that keep their size, or repeat; nil stretches the whole image.
+    public var slices: Slices?
+    public var isAntialiased = true
     /// Images stretch to the destination rectangle; the first image row appears at its top.
-    public init(source: Source, interpolation: Interpolation = .high) {
-        self.source = source; self.interpolation = interpolation
+    public init(source: Source, interpolation: Interpolation = .high, symbolWeight: Double? = nil) {
+        self.source = source; self.interpolation = interpolation; self.symbolWeight = symbolWeight
     }
+}
+
+/// Pixels that are already decoded. Two are equal only when they are the same ones: comparing the pixels costs too much.
+public final class RenderBitmap: Hashable, @unchecked Sendable {
+    /// The platform's image: a `CGImage` on Apple's platforms.
+    public let native: AnyObject
+    public init(native: AnyObject) { self.native = native }
+    public static func == (lhs: RenderBitmap, rhs: RenderBitmap) -> Bool { lhs.native === rhs.native }
+    public func hash(into hasher: inout Hasher) { hasher.combine(ObjectIdentifier(native)) }
 }
 
 public struct RenderShadow: Equatable, Sendable {
@@ -162,6 +244,7 @@ public enum RenderBlendMode: String, Equatable, Sendable {
     case normal, multiply, screen, overlay, darken, lighten, colorDodge, colorBurn
     case softLight, hardLight, difference, exclusion, hue, saturation, color, luminosity
     case sourceAtop, destinationOver, destinationOut, plusDarker, plusLighter
+    case sourceIn, sourceOut, destinationIn, destinationAtop, xor, copy, clear
 }
 
 /// Resolved visual data only: no views, attributes, event handlers or animation closures.
@@ -235,6 +318,8 @@ public struct RenderControl: Hashable, Sendable {
         case pushButton
         /// The box of a checkbox, without its title.
         case checkbox
+        /// The circle of a radio button, without its title.
+        case radio
         /// The track and knob of a switch.
         case `switch`
         /// The bar and knob of a horizontal slider, with ``RenderControl/value`` as where the knob is.
@@ -267,6 +352,10 @@ public struct RenderControl: Hashable, Sendable {
     public var isDark: Bool
     /// Whether a checkbox is ticked or a switch is on.
     public var isOn: Bool
+    /// Whether a checkbox stands for several values that are not the same.
+    public var isMixed = false
+    /// Whether a pull down button has its arrow.
+    public var showsIndicator = true
     /// Whether its window is the key window of the active app: only then do controls show the accent color.
     public var isActive: Bool
     /// The color that takes the place of the system accent, if any.
@@ -307,7 +396,7 @@ public struct RenderControl: Hashable, Sendable {
         guard isActive, isEnabled else { return false }
         return switch kind {
         case .pushButton: isProminent
-        case .checkbox, .switch: isOn
+        case .checkbox, .radio, .switch: isOn
         case .slider, .popupButton, .pullDownButton: true
         case .stepper, .textField, .textFieldRounded, .segmentedPicker: false
         }

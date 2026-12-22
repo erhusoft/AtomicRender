@@ -76,6 +76,89 @@ public struct RenderPath: Equatable, Sendable {
         ])
     }
 
+    /// The radius of each corner of a rectangle.
+    public struct Corners: Equatable, Sendable {
+        public var topLeft, topRight, bottomRight, bottomLeft: Double
+
+        public init(topLeft: Double, topRight: Double, bottomRight: Double, bottomLeft: Double) {
+            self.topLeft = topLeft; self.topRight = topRight
+            self.bottomRight = bottomRight; self.bottomLeft = bottomLeft
+        }
+
+        public init(all radius: Double) {
+            self.init(topLeft: radius, topRight: radius, bottomRight: radius, bottomLeft: radius)
+        }
+
+        /// The radii that fit in a rectangle: on a side too short for its two corners the smaller one stays as it is,
+        /// up to half of the side.
+        func fitting(width: Double, height: Double) -> Corners {
+            func fit(_ a: Double, _ b: Double, _ side: Double) -> (Double, Double) {
+                let (a, b, half) = (max(0, a), max(0, b), side / 2)
+                if a + b <= side { return (a, b) }
+                return a <= half ? (a, side - a) : b <= half ? (side - b, b) : (half, half)
+            }
+            let top = fit(topLeft, topRight, width), bottom = fit(bottomLeft, bottomRight, width)
+            let left = fit(topLeft, bottomLeft, height), right = fit(topRight, bottomRight, height)
+            return Corners(topLeft: min(top.0, left.0), topRight: min(top.1, right.0),
+                           bottomRight: min(bottom.1, right.1), bottomLeft: min(bottom.0, left.1))
+        }
+    }
+
+    /// A rectangle with rounded corners as SwiftUI traces it: clockwise from the middle of its right side.
+    ///
+    /// The corners of the continuous style bend little by little, starting half a radius before the circular ones, or at
+    /// the middle of the side when there is no room for that.
+    public static func rounded(_ r: RenderRect, corners: Corners, continuous: Bool) -> Self {
+        let left = r.x, top = r.y, right = r.x + r.width, bottom = r.y + r.height
+        let c = corners.fitting(width: r.width, height: r.height)
+        // What is left straight of each side goes half to each of its corners.
+        let topRoom = (r.width - c.topLeft - c.topRight) / 2, bottomRoom = (r.width - c.bottomLeft - c.bottomRight) / 2
+        let leftRoom = (r.height - c.topLeft - c.bottomLeft) / 2, rightRoom = (r.height - c.topRight - c.bottomRight) / 2
+        var elements: [Element] = [.move(.init(x: right, y: top + c.topRight + rightRoom))]
+        elements.reserveCapacity(continuous ? 18 : 10)
+
+        /// Adds the side that ends at a corner, and the corner.
+        /// - Parameters:
+        ///   - incoming: Points back along the side that arrives; `outgoing` along the one that leaves.
+        ///   - before, after: How much longer than the radius the bend may be along those sides.
+        func corner(_ x: Double, _ y: Double, _ radius: Double, incoming: (Double, Double), outgoing: (Double, Double),
+                    before: Double, after: Double) {
+            let q = radius
+            func point(_ a: Double, _ b: Double) -> RenderPoint {
+                .init(x: x + a * incoming.0 + b * outgoing.0, y: y + a * incoming.1 + b * outgoing.1)
+            }
+            guard q > 0 else { return elements.append(.line(point(0, 0))) }
+            guard continuous else {
+                let k = q * (1 - 0.5522847498307936)
+                elements.append(.line(point(q, 0)))
+                elements.append(.cubic(control1: point(k, 0), control2: point(0, k), end: point(0, q)))
+                return
+            }
+            /// Where the bend starts and its two control points along a side with `spare` room for it.
+            func bend(_ spare: Double) -> (start: Double, near: Double, far: Double) {
+                let share = min(1, max(0, spare / q / 0.52866471))
+                return (min(q + spare, 1.52866471 * q), (0.96 + share * 0.12849296) * q, (0.82 + share * 0.04840682) * q)
+            }
+            let (a, b) = (bend(before), bend(after))
+            let (long, short, middle, inner) = (0.63149399 * q, 0.07491100 * q, 0.37282392 * q, 0.16905899 * q)
+            elements.append(.line(point(a.start, 0)))
+            elements.append(.cubic(control1: point(a.near, 0), control2: point(a.far, 0), end: point(long, short)))
+            elements.append(.cubic(control1: point(middle, inner), control2: point(inner, middle), end: point(short, long)))
+            elements.append(.cubic(control1: point(0, b.far), control2: point(0, b.near), end: point(0, b.start)))
+        }
+        corner(right, bottom, c.bottomRight, incoming: (0, -1), outgoing: (-1, 0), before: rightRoom, after: bottomRoom)
+        corner(left, bottom, c.bottomLeft, incoming: (1, 0), outgoing: (0, -1), before: bottomRoom, after: leftRoom)
+        corner(left, top, c.topLeft, incoming: (0, 1), outgoing: (1, 0), before: leftRoom, after: topRoom)
+        corner(right, top, c.topRight, incoming: (-1, 0), outgoing: (0, 1), before: topRoom, after: rightRoom)
+        elements.append(.close)
+        return Self(elements: elements)
+    }
+
+    /// A rectangle with corners of the continuous style.
+    public static func continuousRoundedRect(_ r: RenderRect, radius: Double) -> Self {
+        min(radius, r.width, r.height) > 0 ? .rounded(r, corners: .init(all: radius), continuous: true) : .rect(r)
+    }
+
     public static func roundedRect(_ r: RenderRect, radius: Double) -> Self {
         let q = max(0, min(radius, min(r.width, r.height) / 2)), k = 0.5522847498307936
         let x = r.x, y = r.y, right = x + r.width, bottom = y + r.height

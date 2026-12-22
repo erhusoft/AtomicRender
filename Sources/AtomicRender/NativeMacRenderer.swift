@@ -66,11 +66,19 @@ import ImageIO
         let textMatrix = target.textMatrix, textPosition = target.textPosition
         var scopes: [(scope: Scope, context: CGContext)] = []
         var blurs: [BlurFrame] = []
+        // The clips in force that `context` does not have yet, but for the pixels around them; for each open scope, those
+        // there were outside of it, and the context whose state was saved to apply them around it.
+        var clips: [RoundedClip] = []
+        var outer: [(clips: [RoundedClip], context: CGContext?)] = []
         defer {
             // An error may leave scopes open; those of offscreen contexts are simply dropped with them.
-            for (scope, owner) in scopes.reversed() where owner === target && (scope == .state || scope == .layer) {
-                if scope == .layer { target.endTransparencyLayer() }
-                target.restoreGState()
+            for index in outer.indices.reversed() {
+                if index < scopes.count, scopes[index].context === target {
+                    let scope = scopes[index].scope
+                    if scope == .layer { target.endTransparencyLayer() }
+                    if scope == .layer || scope == .state { target.restoreGState() }
+                }
+                if outer[index].context === target { target.restoreGState() }
             }
             target.restoreGState()
             target.textMatrix = textMatrix
@@ -79,9 +87,41 @@ import ImageIO
         // A missing image leaves its place empty; it is reported once the rest of the frame has been drawn.
         var missingImage = false
         for command in list.commands {
+            var clipped: CGContext?
+            defer { clipped?.restoreGState() }
+            switch command {
+            case .fill, .stroke, .text, .image, .control:
+                guard !clips.isEmpty else { break }
+                let area = area(of: command), margin = pixel(of: context)
+                let crossed = clips.filter { clip in area.map { !clip.holds($0, margin: margin) } ?? true }
+                guard !crossed.isEmpty else { break }
+                context.saveGState()
+                clipped = context
+                for clip in crossed { context.apply(clip) }
+            case .save:
+                outer.append((clips, nil))
+            case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix:
+                // What is inside is drawn as one, and may end up elsewhere: the clips are for the whole of it.
+                outer.append((clips, clips.isEmpty ? nil : context))
+                guard !clips.isEmpty else { break }
+                context.saveGState()
+                for clip in clips { context.apply(clip) }
+                clips = []
+            case .transform:
+                for clip in clips { context.apply(clip) }
+                clips = []
+            case .clip, .clipAliased, .opacity, .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix:
+                break
+            }
             switch command {
             case let .fill(path, paint, rule):
                 guard !path.elements.isEmpty else { continue }
+                if case let .color(color) = paint {
+                    context.setFillColor(color.cgColor)
+                    context.addPath(path.cgPath)
+                    context.fillPath(using: rule == .evenOdd ? .evenOdd : .winding)
+                    continue
+                }
                 context.saveGState()
                 context.addPath(path.cgPath)
                 context.clip(using: rule == .evenOdd ? .evenOdd : .winding)
@@ -99,6 +139,12 @@ import ImageIO
                 context.setMiterLimit(style.miterLimit)
                 context.setLineDash(phase: style.dashPhase, lengths: style.dash.map { CGFloat($0) })
                 context.addPath(path.cgPath)
+                if case let .color(color) = paint {
+                    context.setStrokeColor(color.cgColor)
+                    context.strokePath()
+                    context.restoreGState()
+                    continue
+                }
                 context.replacePathWithStrokedPath()
                 context.clip()
                 do { try draw(paint, in: context) }
@@ -121,27 +167,48 @@ import ImageIO
                 if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
                     continue
                 }
-                guard let native = imageResolver?(image.source) ?? resolve(image.source, size: rect, in: context) else {
+                let given = imageResolver?(image.source)
+                guard let native = given ?? resolve(image, size: rect, in: context) else {
                     missingImage = true
                     continue
                 }
                 context.saveGState()
-                context.interpolationQuality = image.interpolation == .nearest ? .none : .high
+                context.interpolationQuality = switch image.interpolation {
+                case .nearest: .none
+                case .low: .low
+                case .medium: .medium
+                case .high: .high
+                }
+                if !image.isAntialiased { context.setShouldAntialias(false) }
                 // CGImage rows are y-up when drawn; flip locally to preserve a top-left image origin.
                 context.translateBy(x: rect.x, y: rect.y + rect.height)
                 context.scaleBy(x: 1, y: -1)
                 let destination = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
-                if case let .systemSymbol(_, _, tint?, .monochrome) = image.source {
+                if given != nil, case let .systemSymbol(_, _, tint?, .monochrome) = image.source {
+                    // The symbols found here come in their color already.
                     context.clip(to: destination, mask: native)
                     context.setFillColor(textColorResolver(tint).cgColor)
                     context.fill(destination)
-                } else { context.draw(native, in: destination) }
+                } else if let tint = image.tint {
+                    // A stencil: the image picks where the color goes.
+                    context.beginTransparencyLayer(in: destination, auxiliaryInfo: nil)
+                    Self.draw(native, image.slices, in: destination, context: context)
+                    context.setBlendMode(.sourceIn)
+                    context.setFillColor(textColorResolver(tint).cgColor)
+                    context.fill(destination)
+                    context.endTransparencyLayer()
+                } else { Self.draw(native, image.slices, in: destination, context: context) }
                 context.restoreGState()
             case .save: context.saveGState(); scopes.append((.state, context))
             case .restore: context.restoreGState(); scopes.removeLast()
             case let .transform(t):
                 context.concatenate(CGAffineTransform(a: t.a, b: t.b, c: t.c, d: t.d, tx: t.tx, ty: t.ty))
             case let .clip(path, rule):
+                if context.ctm.b == 0, context.ctm.c == 0, let clip = RoundedClip(path) {
+                    context.clip(to: clip.bounds(in: context))
+                    clips.append(clip)
+                    continue
+                }
                 context.addPath(path.cgPath)
                 context.clip(using: rule == .evenOdd ? .evenOdd : .winding)
             case let .clipAliased(path, rule):
@@ -194,8 +261,41 @@ import ImageIO
                 context = frame.parent
                 endOffscreen(frame)
             }
+            switch command {
+            case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix:
+                let around = outer.removeLast()
+                around.context?.restoreGState()
+                clips = around.clips
+            default: break
+            }
         }
         if missingImage { throw RenderError.imageUnavailable }
+    }
+
+    /// The size of a pixel of `context`.
+    private func pixel(of context: CGContext) -> Double {
+        let scale = min(abs(context.ctm.a), abs(context.ctm.d))
+        return scale > 0 ? 1 / scale : 1
+    }
+
+    /// Where `command` draws, or `nil` when it could be anywhere.
+    private func area(of command: RenderCommand) -> CGRect? {
+        switch command {
+        case let .fill(path, _, _):
+            return path.cgPath.boundingBox
+        case let .stroke(path, _, style):
+            // Sharp corners reach further than half of the width.
+            return path.cgPath.boundingBox.insetBy(dx: -style.width * max(1, style.miterLimit), dy: -style.width * max(1, style.miterLimit))
+        case let .image(_, rect):
+            return rect.cgRect
+        case let .control(_, rect):
+            return rect.cgRect.insetBy(dx: -Self.controlCacheMargin, dy: -Self.controlCacheMargin)
+        case let .text(text, rect):
+            guard text.runs.isEmpty else { return nil }
+            return layout(for: text, in: rect).ink.offsetBy(dx: rect.x, dy: rect.y)
+        default:
+            return nil
+        }
     }
 
     /// Opens an offscreen bitmap that covers `bounds` and the spread of the blur, in the device pixels of `context`, with
@@ -543,12 +643,13 @@ import ImageIO
                 let frame = NSRect(x: rect.x - margins.horizontal, y: rect.y + margins.top,
                                    width: rect.width + 2 * margins.horizontal, height: rect.height)
                 cell.drawBezel(withFrame: frame, in: view)
-            case .checkbox:
+            case .checkbox, .radio:
                 let cell = NSButtonCell(textCell: "")
-                cell.setButtonType(.switch)
+                cell.setButtonType(control.kind == .radio ? .radio : .switch)
                 cell.imagePosition = .imageOnly
                 cell.controlSize = control.size.appKit
-                cell.state = control.isOn ? .on : .off
+                cell.allowsMixedState = control.isMixed
+                cell.state = control.isMixed ? .mixed : control.isOn ? .on : .off
                 cell.isEnabled = control.isEnabled
                 cell.isHighlighted = control.isPressed
                 // The cell is larger than the box it draws, which sits in its middle.
@@ -648,7 +749,10 @@ import ImageIO
                 popup.addItem(withTitle: "")
                 guard let cell = popup.cell as? NSPopUpButtonCell else { return }
                 cell.isHighlighted = control.isPressed
-                let margins = control.kind == .pullDownButton ? control.size.pullDownMargins : control.size.popupMargins
+                if !control.showsIndicator { cell.arrowPosition = .noArrow }
+                var margins = control.kind == .pullDownButton ? control.size.pullDownMargins : control.size.popupMargins
+                // Without its arrow the cell draws its border further in.
+                if !control.showsIndicator { margins.left += 4; margins.right += 3 }
                 let frame = NSRect(x: rect.x - margins.left, y: rect.y + margins.top,
                                    width: rect.width + margins.left + margins.right, height: rect.height)
                 view.addSubview(popup)
@@ -657,7 +761,7 @@ import ImageIO
             }
         }
         if let tint = control.tint, control.showsAccent,
-           control.kind == .checkbox || control.kind == .switch || control.kind == .popupButton || control.kind == .pullDownButton {
+           control.kind == .checkbox || control.kind == .radio || control.kind == .switch || control.kind == .popupButton || control.kind == .pullDownButton {
             recolor(control, in: rect, with: tint, context: context)
         }
     }
@@ -759,6 +863,9 @@ import ImageIO
         case .checkbox:
             shape = bounds
             radius = min(rect.width, rect.height) * 0.22
+        case .radio:
+            shape = bounds
+            radius = min(rect.width, rect.height) / 2
         case .switch:
             // Cover the full switch capsule (including top edge) while excluding the circular knob
             // so the knob stays neutral white/light-gray instead of picking up the tint color.
@@ -802,62 +909,99 @@ import ImageIO
     }
 
     private struct CachedTextLayout {
+        let lines: RenderTextLayout.Lines
         let layout: RenderTextLayout
-        let width: Double
+        /// Where the text is drawn, from its corner.
+        let ink: CGRect
+
+        init(_ layout: RenderTextLayout, width: Double) {
+            self.layout = layout
+            lines = layout.lines(width: width)
+            ink = layout.ink(of: lines)
+        }
     }
 
     @MainActor private static var textLayoutCache: [TextLayoutCacheKey: CachedTextLayout] = [:]
 
-    private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
-        guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return }
+    /// The lines of `text` as they are drawn in `rect`.
+    private func layout(for text: RenderText, in rect: RenderRect) -> CachedTextLayout {
         let resolvedColor = textColorResolver(text.color)
         let color = resolvedColor.cgColor
-        let layout: RenderTextLayout
-        let width: Double
-        if text.runs.isEmpty {
-            let key = TextLayoutCacheKey(
-                text: text,
-                resolvedColor: resolvedColor,
-                width: Int((rect.width * 4).rounded()),
-                height: Int((rect.height * 4).rounded())
-            )
-            if let cached = Self.textLayoutCache[key] {
-                layout = cached.layout
-                width = cached.width
-            } else {
-                var built = RenderTextLayout(text, color: color, resolve: textColorResolver)
-                let fits = text.minimumScaleFactor < 1 || text.allowsTightening
-                var w = rect.width
-                if fits {
-                    built = RenderTextLayout.fitted(text, width: w, color: color).0
-                } else if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
-                    w = max(w, ceil(built.naturalWidth))
-                }
-                if Self.textLayoutCache.count >= 1024 {
-                    Self.textLayoutCache.removeAll(keepingCapacity: true)
-                }
-                Self.textLayoutCache[key] = CachedTextLayout(layout: built, width: w)
-                layout = built
-                width = w
-            }
-        } else {
-            var built = RenderTextLayout(text, color: color, resolve: textColorResolver)
-            let fits = text.minimumScaleFactor < 1 || text.allowsTightening
-            var w = rect.width
-            if fits {
-                built = RenderTextLayout.fitted(text, width: w, color: color).0
+        func build() -> CachedTextLayout {
+            var layout = RenderTextLayout(text, color: color, resolve: textColorResolver)
+            var width = rect.width
+            if text.minimumScaleFactor < 1 || text.allowsTightening {
+                layout = RenderTextLayout.fitted(text, width: width, color: color).0
             } else if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
-                w = max(w, ceil(built.naturalWidth))
+                width = max(width, ceil(layout.naturalWidth))
             }
-            layout = built
-            width = w
+            return CachedTextLayout(layout, width: width)
         }
+        // The colors of the parts depend on the appearance too.
+        guard text.runs.isEmpty else { return build() }
+        let key = TextLayoutCacheKey(
+            text: text,
+            resolvedColor: resolvedColor,
+            width: Int((rect.width * 4).rounded()),
+            height: Int((rect.height * 4).rounded())
+        )
+        if let cached = Self.textLayoutCache[key] { return cached }
+        let layout = build()
+        if Self.textLayoutCache.count >= 1024 {
+            Self.textLayoutCache.removeAll(keepingCapacity: true)
+        }
+        Self.textLayoutCache[key] = layout
+        return layout
+    }
+
+    private func draw(_ text: RenderText, in rect: RenderRect, context: CGContext) {
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return }
+        let found = layout(for: text, in: rect)
         context.saveGState()
         context.translateBy(x: rect.x, y: rect.y)
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
-        layout.draw(width: width, in: context, color: color)
+        found.layout.draw(found.lines, in: context, color: textColorResolver(text.color).cgColor)
         context.restoreGState()
+    }
+
+    /// Draws an image in a rectangle whose origin is at its bottom, keeping or repeating the parts its slices say.
+    private static func draw(_ image: CGImage, _ slices: RenderImage.Slices?, in rect: CGRect, context: CGContext) {
+        guard let slices, slices.width > 0, slices.height > 0 else { return context.draw(image, in: rect) }
+        /// Where each of the three parts of a side starts and ends, in the image and in the rectangle.
+        func spans(_ first: Double, _ last: Double, natural: Double, length: Double) -> [(from: ClosedRange<Double>, to: ClosedRange<Double>)] {
+            let start = min(max(first, 0), natural), end = max(natural - max(last, 0), start)
+            // Edges that do not fit share the room there is.
+            let edges = start + natural - end
+            let scale = edges > length && edges > 0 ? length / edges : 1
+            let low = start * scale, high = max(length - (natural - end) * scale, low)
+            return [(0...start, 0...low), (start...end, low...high), (end...natural, high...length)]
+        }
+        let columns = spans(slices.left, slices.right, natural: slices.width, length: rect.width)
+        let rows = spans(slices.top, slices.bottom, natural: slices.height, length: rect.height)
+        let scaleX = Double(image.width) / slices.width, scaleY = Double(image.height) / slices.height
+        for row in rows {
+            for column in columns {
+                let source = CGRect(x: column.from.lowerBound * scaleX, y: row.from.lowerBound * scaleY,
+                                    width: (column.from.upperBound - column.from.lowerBound) * scaleX,
+                                    height: (row.from.upperBound - row.from.lowerBound) * scaleY)
+                let width = column.to.upperBound - column.to.lowerBound, height = row.to.upperBound - row.to.lowerBound
+                guard source.width > 0, source.height > 0, width > 0, height > 0,
+                      let part = image.cropping(to: source) else { continue }
+                // The rows of the image go down and the ones of the context up.
+                let area = CGRect(x: rect.minX + column.to.lowerBound, y: rect.maxY - row.to.upperBound,
+                                  width: width, height: height)
+                guard slices.tiles else { context.draw(part, in: area); continue }
+                let tile = CGSize(width: column.from.upperBound - column.from.lowerBound,
+                                  height: row.from.upperBound - row.from.lowerBound)
+                context.saveGState()
+                context.clip(to: area)
+                // The first tile is at the top left corner.
+                context.draw(part, in: CGRect(x: area.minX, y: area.maxY - tile.height, width: tile.width, height: tile.height),
+                             byTiling: true)
+                context.restoreGState()
+            }
+        }
     }
 
     private struct SymbolCacheKey: Hashable {
@@ -865,6 +1009,8 @@ import ImageIO
         let pointSize: UInt64
         let tint: RenderColor?
         let mode: RenderSymbolMode
+        let weight: Double?
+        let variableValue: Double?
         let width: Int
         let height: Int
         let scaleX: Int
@@ -874,7 +1020,7 @@ import ImageIO
     @MainActor private static var symbolImageCache: [SymbolCacheKey: CGImage] = [:]
 
     /// Resolves images that can be drawn at any size for the pixels `size` covers in `context`.
-    private func resolve(_ source: RenderImage.Source, size: RenderRect, in context: CGContext) -> CGImage? {
+    private func resolve(_ image: RenderImage, size: RenderRect, in context: CGContext) -> CGImage? {
         let ctm = context.ctm
         let sx = max(1, hypot(ctm.a, ctm.b))
         let sy = max(1, hypot(ctm.c, ctm.d))
@@ -884,22 +1030,36 @@ import ImageIO
             var proposed = CGRect(x: 0, y: 0, width: size.width, height: size.height)
             return image?.cgImage(forProposedRect: &proposed, context: nil, hints: [.ctm: scale])
         }
-        switch source {
+        /// The shape of `mask` filled with a color, at the same pixels.
+        func tinted(_ mask: CGImage, _ color: RenderColor) -> CGImage? {
+            let area = CGRect(x: 0, y: 0, width: mask.width, height: mask.height)
+            guard let bitmap = try? bitmap(area) else { return nil }
+            bitmap.clip(to: area, mask: mask)
+            bitmap.setFillColor(color.cgColor)
+            bitmap.fill(area)
+            return bitmap.makeImage()
+        }
+        let weight = image.symbolWeight
+        switch image.source {
         case let .encoded(data):
             return CGImageSourceCreateWithData(data as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
         case let .file(url):
             return CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+        case let .bitmap(bitmap):
+            return CFGetTypeID(bitmap.native) == CGImage.typeID ? unsafeDowncast(bitmap.native, to: CGImage.self) : nil
         case let .named(name, bundlePath):
             let bundle = bundlePath.flatMap(Bundle.init(path:)) ?? .main
             let image = bundle.image(forResource: NSImage.Name(name)) ?? NSImage(named: NSImage.Name(name))
             return rasterized(image)
         case let .systemSymbol(name, pointSize, tint, mode):
-            let resolvedTint = mode == .monochrome ? nil : tint.map(textColorResolver)
+            let resolvedTint = tint.map(textColorResolver)
             let key = SymbolCacheKey(
                 name: name,
                 pointSize: pointSize.bitPattern,
                 tint: resolvedTint,
                 mode: mode,
+                weight: weight,
+                variableValue: image.symbolVariableValue,
                 width: Int((size.width * 4).rounded()),
                 height: Int((size.height * 4).rounded()),
                 scaleX: Int((sx * 100).rounded()),
@@ -908,12 +1068,12 @@ import ImageIO
             if let cached = Self.symbolImageCache[key] {
                 return cached
             }
-            // A monochrome symbol is drawn as a mask in its tint; the other modes carry their colors in the image.
             func nsColor(_ color: RenderColor) -> NSColor {
                 let resolved = textColorResolver(color)
                 return NSColor(srgbRed: resolved.red, green: resolved.green, blue: resolved.blue, alpha: resolved.alpha)
             }
-            var configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: .regular)
+            var configuration = NSImage.SymbolConfiguration(
+                pointSize: pointSize, weight: RenderTextLayout.nsWeight(weight ?? 400))
             switch mode {
             case .monochrome: break
             case .hierarchical:
@@ -923,9 +1083,13 @@ import ImageIO
             case .multicolor:
                 configuration = configuration.applying(.preferringMulticolor())
             }
-            let image = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
-                .withSymbolConfiguration(configuration)
-            guard let cg = rasterized(image) else { return nil }
+            let symbol = image.symbolVariableValue.map {
+                NSImage(systemSymbolName: name, variableValue: $0, accessibilityDescription: nil)
+            } ?? NSImage(systemSymbolName: name, accessibilityDescription: nil)
+            let image = symbol?.withSymbolConfiguration(configuration)
+            guard var cg = rasterized(image) else { return nil }
+            // The other modes already carry their colors in the image.
+            if mode == .monochrome, let resolvedTint { cg = tinted(cg, resolvedTint) ?? cg }
             if Self.symbolImageCache.count >= 512 {
                 Self.symbolImageCache.removeAll(keepingCapacity: true)
             }
@@ -935,12 +1099,19 @@ import ImageIO
     }
 }
 
+private extension CGContext {
+    func apply(_ clip: RoundedClip) {
+        addPath(clip.path)
+        self.clip()
+    }
+}
+
 private extension RenderPoint { var cgPoint: CGPoint { CGPoint(x: x, y: y) } }
 private extension RenderRect { var cgRect: CGRect { CGRect(x: x, y: y, width: width, height: height) } }
 extension RenderColor {
     var cgColor: CGColor { CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
 }
-private extension RenderPath {
+extension RenderPath {
     var cgPath: CGPath {
         let path = CGMutablePath()
         for element in elements {
@@ -979,6 +1150,13 @@ private extension RenderBlendMode {
         case .destinationOut: .destinationOut
         case .plusDarker: .plusDarker
         case .plusLighter: .plusLighter
+        case .sourceIn: .sourceIn
+        case .sourceOut: .sourceOut
+        case .destinationIn: .destinationIn
+        case .destinationAtop: .destinationAtop
+        case .xor: .xor
+        case .copy: .copy
+        case .clear: .clear
         }
     }
 }
@@ -1042,10 +1220,10 @@ extension RenderControl.Size {
     /// How far an `NSPopUpButtonCell` insets its bezel inside the frame it is given.
     var popupMargins: (left: Double, right: Double, top: Double) {
         switch self {
-        case .mini: (1, 2, 2)
+        case .mini: (2, 3, 1)
         case .small: (3, 3, 1)
-        case .regular: (2, 2, 2)
-        case .large: (4, 4, 0)
+        case .regular: (3, 3, 2)
+        case .large: (5, 5, 0)
         }
     }
 
@@ -1067,6 +1245,37 @@ extension RenderControl.Size {
         case .regular: (2, 0, 4)
         case .large: (5, 0, -2)
         }
+    }
+}
+extension RenderBitmap {
+    /// The pixels of `image`, turned and mirrored from how they are stored to how they are seen. `orientation` is the
+    /// one of EXIF, from 1 to 8.
+    public convenience init(_ image: CGImage, orientation: Int = 1) {
+        self.init(native: Self.upright(image, orientation))
+    }
+
+    private static func upright(_ image: CGImage, _ orientation: Int) -> CGImage {
+        let width = Double(image.width), height = Double(image.height)
+        // Where a point of the stored image, y up, is once upright.
+        let transform: CGAffineTransform
+        switch orientation {
+        case 2: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: 1, tx: width, ty: 0)
+        case 3: transform = CGAffineTransform(a: -1, b: 0, c: 0, d: -1, tx: width, ty: height)
+        case 4: transform = CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: height)
+        case 5: transform = CGAffineTransform(a: 0, b: -1, c: -1, d: 0, tx: height, ty: width)
+        case 6: transform = CGAffineTransform(a: 0, b: -1, c: 1, d: 0, tx: 0, ty: width)
+        case 7: transform = CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
+        case 8: transform = CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: height, ty: 0)
+        default: return image
+        }
+        let isTurned = orientation >= 5
+        guard let context = CGContext(data: nil, width: isTurned ? image.height : image.width,
+                                      height: isTurned ? image.width : image.height, bitsPerComponent: 8, bytesPerRow: 0,
+                                      space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return image }
+        context.concatenate(transform)
+        context.draw(image, in: CGRect(x: 0, y: 0, width: width, height: height))
+        return context.makeImage() ?? image
     }
 }
 #endif
