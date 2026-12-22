@@ -560,6 +560,7 @@ import ImageIO
             case .slider:
                 // A slider draws through its view, which also keeps its fill color.
                 let slider = NSSlider(value: min(1, max(0, control.value)), minValue: 0, maxValue: 1, target: nil, action: nil)
+                slider.appearance = appearance
                 slider.controlSize = control.size.appKit
                 slider.isEnabled = control.isEnabled
                 if control.tickMarks > 1 {
@@ -596,6 +597,7 @@ import ImageIO
                 context.restoreGState()
             case .switch:
                 let toggle = NSSwitch(frame: NSRect(x: 0, y: 0, width: rect.width, height: rect.height))
+                toggle.appearance = appearance
                 toggle.controlSize = control.size.appKit
                 toggle.state = control.isOn ? .on : .off
                 toggle.isEnabled = control.isEnabled

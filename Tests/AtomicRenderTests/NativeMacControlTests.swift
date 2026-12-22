@@ -2,6 +2,7 @@ import Foundation
 import Testing
 import AtomicRender
 #if os(macOS)
+import AppKit
 import CoreGraphics
 
 private func pixel(_ image: CGImage, _ x: Int, _ y: Int) throws -> (r: Int, g: Int, b: Int, a: Int) {
@@ -12,10 +13,10 @@ private func pixel(_ image: CGImage, _ x: Int, _ y: Int) throws -> (r: Int, g: I
 }
 
 /// The rows and columns where something was drawn.
-private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows: ClosedRange<Int>)? {
+private func inked(_ image: CGImage, over alpha: Int = 40) throws -> (columns: ClosedRange<Int>, rows: ClosedRange<Int>)? {
     var xs: [Int] = [], ys: [Int] = []
     for y in 0..<image.height {
-        for x in 0..<image.width where try pixel(image, x, y).a > 40 {
+        for x in 0..<image.width where try pixel(image, x, y).a > alpha {
             xs.append(x)
             ys.append(y)
         }
@@ -68,7 +69,8 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
             try renderer.image(.init(commands: [.control(control, in: track)]), width: 60, height: 44)
         }
         let off = try image(RenderControl(.switch))
-        let ink = try #require(try inked(off))
+        // The track of a switch that is off is a faint grey in the light appearance.
+        let ink = try #require(try inked(off, over: 15))
         #expect(abs(ink.columns.lowerBound - 10) <= 1 && abs(ink.columns.upperBound - 47) <= 1)
         #expect(abs(ink.rows.lowerBound - 10) <= 1 && abs(ink.rows.upperBound - 31) <= 2)
         // The knob sits on the left when off, on the right when on; the track is in the accent color when on.
@@ -108,6 +110,26 @@ private func inked(_ image: CGImage) throws -> (columns: ClosedRange<Int>, rows:
         #expect(high.color.b > high.color.r + 60)
         let tinted = try fill(image(RenderControl(.slider, tint: RenderColor(red: 1, green: 0, blue: 0), value: 0.8)))
         #expect(tinted.color.r > tinted.color.b + 60)
+    }
+
+    /// The appearance of the control is its own, whatever the one of the app is.
+    @Test func theBarOfASliderShowsInTheAppearanceOfItsWindow() throws {
+        let app = NSApplication.shared
+        let previous = app.appearance
+        defer { app.appearance = previous }
+        func bar(isDark: Bool) throws -> (r: Int, g: Int, b: Int, a: Int) {
+            let image = try renderer.image(.init(commands: [
+                .fill(.rect(RenderRect(x: 0, y: 0, width: 200, height: 40)),
+                      paint: .color(isDark ? RenderColor(red: 0.1, green: 0.1, blue: 0.1) : RenderColor(red: 0.95, green: 0.95, blue: 0.95))),
+                .control(RenderControl(.slider, isDark: isDark, value: 0), in: RenderRect(x: 10, y: 10, width: 180, height: 20)),
+            ]), width: 200, height: 40)
+            return try pixel(image, 120, 20)
+        }
+        for name in [NSAppearance.Name.aqua, .darkAqua] {
+            app.appearance = NSAppearance(named: name)
+            #expect(try bar(isDark: false).r < 236)
+            #expect(try bar(isDark: true).r > 32)
+        }
     }
 
     @Test func aStepperFillsItsRectangle() throws {
