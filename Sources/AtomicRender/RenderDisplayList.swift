@@ -14,17 +14,18 @@ public struct RenderColor: Hashable, Sendable {
     public static let white = Self(red: 1, green: 1, blue: 1)
 }
 
-public struct RenderGradientStop: Equatable, Sendable {
+public struct RenderGradientStop: Hashable, Sendable {
     public var color: RenderColor
     public var location: Double
     public init(color: RenderColor, location: Double) { self.color = color; self.location = location }
 }
 
-public enum RenderPaint: Equatable, Sendable {
+public enum RenderPaint: Hashable, Sendable {
     case color(RenderColor)
     /// Locations are in [0, 1], ordered nondecreasingly; endpoints are in drawing coordinates.
     case linearGradient(stops: [RenderGradientStop], start: RenderPoint, end: RenderPoint)
-    case radialGradient(stops: [RenderGradientStop], center: RenderPoint, startRadius: Double, endRadius: Double)
+    /// In circles, or in ellipses `heightScale` times as tall as they are wide.
+    case radialGradient(stops: [RenderGradientStop], center: RenderPoint, startRadius: Double, endRadius: Double, heightScale: Double = 1)
     /// Turns around `center`, clockwise on screen, starting at `angle` radians from the positive x axis.
     case conicGradient(stops: [RenderGradientStop], center: RenderPoint, angle: Double)
 }
@@ -104,6 +105,8 @@ public struct RenderText: Hashable, Sendable {
     public var lineSpacing: Double = 0
     /// The most lines shown; the last one shown ends with an ellipsis when the text does not fit.
     public var lineLimit: Int? = nil
+    /// The room there is for the lines; those past it are not shown, but for the first.
+    public var maxHeight: Double? = nil
     public var truncation: Truncation = .tail
     /// Digits all take the same width.
     public var monospacedDigit = false
@@ -111,6 +114,10 @@ public struct RenderText: Hashable, Sendable {
     public var minimumScaleFactor: Double = 1
     /// Whether the characters may come a little closer to fit before the text shrinks or is truncated.
     public var allowsTightening = false
+    /// The pixels in a point of where the text is shown: its lines stand on whole ones.
+    public var displayScale: Double = 1
+    /// What colors the letters in place of `color`: all those that no part gives a color to, as one.
+    public var gradient: RenderTextGradient? = nil
     /// Parts of the text set differently from the rest, in order and not overlapping.
     public var runs: [RenderTextRun] = []
 
@@ -121,6 +128,38 @@ public struct RenderText: Hashable, Sendable {
                 alignment: Alignment = .leading) {
         self.string = string; self.fontName = fontName; self.fontSize = fontSize
         self.isBold = isBold; self.isItalic = isItalic; self.color = color; self.alignment = alignment
+    }
+}
+
+/// A gradient over letters. Its points are told in the rectangle those letters take, from 0 to 1.
+public struct RenderTextGradient: Hashable, Sendable {
+    public var paint: RenderPaint
+    /// Whether the radii are parts of the sides of the rectangle too, which makes ellipses of the circles.
+    public var isElliptical: Bool
+    /// What it goes over in place of the letters, from the top left corner of the text.
+    public var bounds: RenderRect?
+
+    public init(_ paint: RenderPaint, isElliptical: Bool = false) {
+        self.paint = paint
+        self.isElliptical = isElliptical
+    }
+
+    /// The gradient over letters that take `rect`.
+    public func paint(in rect: RenderRect) -> RenderPaint {
+        func placed(_ point: RenderPoint) -> RenderPoint {
+            RenderPoint(x: rect.x + point.x * rect.width, y: rect.y + point.y * rect.height)
+        }
+        switch paint {
+        case .color: return paint
+        case let .linearGradient(stops, start, end): return .linearGradient(stops: stops, start: placed(start), end: placed(end))
+        case let .radialGradient(stops, center, start, end, heightScale):
+            guard isElliptical, rect.width > 0, rect.height > 0 else {
+                return .radialGradient(stops: stops, center: placed(center), startRadius: start, endRadius: end, heightScale: heightScale)
+            }
+            return .radialGradient(stops: stops, center: placed(center), startRadius: start * rect.width,
+                                   endRadius: end * rect.width, heightScale: rect.height / rect.width)
+        case let .conicGradient(stops, center, angle): return .conicGradient(stops: stops, center: placed(center), angle: angle)
+        }
     }
 }
 
@@ -139,6 +178,8 @@ public struct RenderTextRun: Hashable, Sendable {
     public var monospacedDigit: Bool?
     public var isItalic: Bool?
     public var color: RenderColor?
+    /// What colors the letters in place of `color`: all those of the text with the same one, together.
+    public var gradient: RenderTextGradient?
     /// A color filled behind the part's letters.
     public var background: RenderColor?
     public var isUnderlined: Bool?
@@ -148,10 +189,19 @@ public struct RenderTextRun: Hashable, Sendable {
     public var width: Double?
     /// Extra space after each character, in points.
     public var kerning: Double?
+    /// The size of the font whose lines the part has, when its letters are smaller.
+    public var lineFontSize: Double?
     /// How far the part's letters are raised above the line, in points.
     public var baselineOffset: Double?
     /// The image drawn in place of the part, which is a single character.
     public var image: Image?
+    /// Something the part is told apart by, which does not change how it looks.
+    public var tag: Tag?
+
+    public struct Tag: Hashable, @unchecked Sendable {
+        public var value: AnyHashable
+        public init(_ value: AnyHashable) { self.value = value }
+    }
 
     /// An image in a line of text: a symbol sits in the middle of the letters and the others on the line.
     public struct Image: Hashable, Sendable {
@@ -159,14 +209,19 @@ public struct RenderTextRun: Hashable, Sendable {
         /// The size it is drawn at, or its own.
         public var width: Double?
         public var height: Double?
+        /// Pixels per point of where the text is drawn: a symbol is set on them.
+        public var scale = 1.0
+        /// Whether a symbol is the one for dark views.
+        public var isDark = false
         public init(source: RenderImage.Source, width: Double? = nil, height: Double? = nil) {
             self.source = source; self.width = width; self.height = height
         }
     }
 
-    public init(location: Int, length: Int) {
+    public init(location: Int, length: Int, baselineOffset: Double? = nil) {
         self.location = location
         self.length = length
+        self.baselineOffset = baselineOffset
     }
 }
 
@@ -208,8 +263,14 @@ public struct RenderImage: Equatable, Sendable {
     public var interpolation: Interpolation
     /// The weight of a system symbol, from 100 to 900; nil is the regular one.
     public var symbolWeight: Double?
+    /// How large a system symbol is for its point size, which has a drawing for each.
+    public var symbolScale = RenderSymbolScale.medium
     /// How much of a variable symbol is on, from 0 to 1; nil draws it whole.
     public var symbolVariableValue: Double?
+    /// Where the outline of a system symbol goes, as parts of the rectangle; nil places it as its image has it.
+    public var symbolInk: RenderRect?
+    /// Whether a system symbol is the one for dark views: some fill what others leave empty, and their own colors change.
+    public var isDark = false
     /// The color the image is a stencil for; nil draws its own colors. System symbols have theirs in the source.
     public var tint: RenderColor?
     /// The parts that keep their size, or repeat; nil stretches the whole image.
@@ -219,6 +280,11 @@ public struct RenderImage: Equatable, Sendable {
     public init(source: Source, interpolation: Interpolation = .high, symbolWeight: Double? = nil) {
         self.source = source; self.interpolation = interpolation; self.symbolWeight = symbolWeight
     }
+}
+
+/// The three drawings a system symbol has for each point size.
+public enum RenderSymbolScale: Hashable, Sendable {
+    case small, medium, large
 }
 
 /// Pixels that are already decoded. Two are equal only when they are the same ones: comparing the pixels costs too much.
@@ -251,10 +317,13 @@ public enum RenderBlendMode: String, Equatable, Sendable {
 public enum RenderCommand: Equatable, Sendable {
     case fill(RenderPath, paint: RenderPaint, rule: RenderFillRule = .nonZero)
     case stroke(RenderPath, paint: RenderPaint, style: RenderStroke)
-    case text(RenderText, in: RenderRect)
+    // The largest ones are kept apart, so that a list of the others, which are most, is not as large.
+    indirect case text(RenderText, in: RenderRect)
+    /// Some of the letters of a text already set, whose top left corner is at the point.
+    case glyphs(RenderGlyphs, at: RenderPoint)
     /// The bezel of a native control, filling the rectangle as the platform's own control of that size would.
-    case control(RenderControl, in: RenderRect)
-    case image(RenderImage, in: RenderRect)
+    indirect case control(RenderControl, in: RenderRect)
+    indirect case image(RenderImage, in: RenderRect)
     case save
     case restore
     case transform(RenderTransform)
@@ -262,11 +331,17 @@ public enum RenderCommand: Equatable, Sendable {
     case clipAliased(RenderPath, rule: RenderFillRule = .nonZero)
     case opacity(Double)
     /// Opacity and shadow apply to the group as a whole. Must be closed by endLayer.
-    case beginLayer(opacity: Double = 1, shadow: RenderShadow? = nil)
+    /// Nothing is drawn outside of `bounds`, in the current coordinates, but for the shadow.
+    case beginLayer(opacity: Double = 1, shadow: RenderShadow? = nil, bounds: RenderRect? = nil)
     case endLayer
+    /// How each of the drawings that follow, up to the matching restore, mixes with what is behind it.
+    case blend(RenderBlendMode)
+    /// What follows, up to the matching endLayer, is drawn apart and mixed as a whole.
     case beginBlend(RenderBlendMode)
     /// The mask uses local coordinates relative to the bounds.
     case beginMask(RenderDisplayList, bounds: RenderRect)
+    /// Lets through what follows, up to the matching restore, as much as the mask is opaque, without drawing it apart.
+    case clipToMask(RenderDisplayList, bounds: RenderRect)
     case endMask
     case beginProjection(RenderProjection, bounds: RenderRect)
     case endProjection
@@ -316,6 +391,8 @@ public struct RenderControl: Hashable, Sendable {
     public enum Kind: Hashable, Sendable {
         /// A rounded push button.
         case pushButton
+        /// A round push button.
+        case circularButton
         /// The box of a checkbox, without its title.
         case checkbox
         /// The circle of a radio button, without its title.
@@ -350,7 +427,7 @@ public struct RenderControl: Hashable, Sendable {
     public var isProminent: Bool
     /// Whether it is drawn for the dark appearance.
     public var isDark: Bool
-    /// Whether a checkbox is ticked or a switch is on.
+    /// Whether a checkbox is ticked, a switch is on or a button stays down.
     public var isOn: Bool
     /// Whether a checkbox stands for several values that are not the same.
     public var isMixed = false
@@ -368,7 +445,8 @@ public struct RenderControl: Hashable, Sendable {
     public var segments: Int
     /// Which of a segmented picker's segments is selected, from zero.
     public var selectedSegment: Int
-    /// The width of every segment of a segmented picker, in points, filling its inside.
+    /// The width of every segment of a segmented picker, in points, each with the line after it, that the last one does
+    /// not show. Without them, all are alike.
     public var segmentWidths: [Double]
 
     public init(_ kind: Kind, size: Size = .regular, isOn: Bool = false, isPressed: Bool = false,
@@ -395,7 +473,7 @@ public struct RenderControl: Hashable, Sendable {
     var showsAccent: Bool {
         guard isActive, isEnabled else { return false }
         return switch kind {
-        case .pushButton: isProminent
+        case .pushButton, .circularButton: isProminent || isOn
         case .checkbox, .radio, .switch: isOn
         case .slider, .popupButton, .pullDownButton: true
         case .stepper, .textField, .textFieldRounded, .segmentedPicker: false

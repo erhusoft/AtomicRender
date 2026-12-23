@@ -10,12 +10,15 @@ import ImageIO
 @MainActor public struct NativeMacRenderer {
     public typealias ImageResolver = (RenderImage.Source) -> CGImage?
     private let imageResolver: ImageResolver?
-    private let textColorResolver: (RenderColor) -> RenderColor
+    let textColorResolver: (RenderColor) -> RenderColor
     private let shadowOffsetYSign: Double
+    /// The colors that the effects which change them work with: those of the screen for what is drawn on it.
+    private let effectColorSpace: CGColorSpace
 
     public init(imageResolver: ImageResolver? = nil,
                 textColorResolver: @escaping (RenderColor) -> RenderColor = { $0 },
-                shadowOffsetYSign: Double = -1) {
+                shadowOffsetYSign: Double = -1, effectColorSpace: CGColorSpace? = nil) {
+        self.effectColorSpace = effectColorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
         self.imageResolver = imageResolver
         self.textColorResolver = textColorResolver
         // AppKit window captures use the opposite shadow offset convention to other CGContext targets.
@@ -90,7 +93,7 @@ import ImageIO
             var clipped: CGContext?
             defer { clipped?.restoreGState() }
             switch command {
-            case .fill, .stroke, .text, .image, .control:
+            case .fill, .stroke, .text, .glyphs, .image, .control:
                 guard !clips.isEmpty else { break }
                 let area = area(of: command), margin = pixel(of: context)
                 let crossed = clips.filter { clip in area.map { !clip.holds($0, margin: margin) } ?? true }
@@ -110,7 +113,7 @@ import ImageIO
             case .transform:
                 for clip in clips { context.apply(clip) }
                 clips = []
-            case .clip, .clipAliased, .opacity, .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix:
+            case .clip, .clipAliased, .clipToMask, .opacity, .blend, .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix:
                 break
             }
             switch command {
@@ -156,6 +159,8 @@ import ImageIO
                     continue
                 }
                 draw(text, in: rect, context: context)
+            case let .glyphs(glyphs, place):
+                draw(glyphs, at: CGPoint(x: place.x, y: place.y), in: context)
             case let .control(control, rect):
                 let clip = context.boundingBoxOfClipPath
                 if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
@@ -167,7 +172,10 @@ import ImageIO
                 if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
                     continue
                 }
-                let given = imageResolver?(image.source)
+                var rect = rect
+                var given = imageResolver?(image.source)
+                var isInPixels = false
+                if given == nil, let drawn = Self.symbol(image, in: rect, context: context, resolvingColors: textColorResolver) { (given, rect, isInPixels) = drawn }
                 guard let native = given ?? resolve(image, size: rect, in: context) else {
                     missingImage = true
                     continue
@@ -180,11 +188,12 @@ import ImageIO
                 case .high: .high
                 }
                 if !image.isAntialiased { context.setShouldAntialias(false) }
+                if isInPixels { context.concatenate(context.ctm.inverted()) }
                 // CGImage rows are y-up when drawn; flip locally to preserve a top-left image origin.
                 context.translateBy(x: rect.x, y: rect.y + rect.height)
                 context.scaleBy(x: 1, y: -1)
                 let destination = CGRect(x: 0, y: 0, width: rect.width, height: rect.height)
-                if given != nil, case let .systemSymbol(_, _, tint?, .monochrome) = image.source {
+                if image.symbolInk == nil, given != nil, case let .systemSymbol(_, _, tint?, .monochrome) = image.source {
                     // The symbols found here come in their color already.
                     context.clip(to: destination, mask: native)
                     context.setFillColor(textColorResolver(tint).cgColor)
@@ -217,15 +226,30 @@ import ImageIO
                 context.clip(using: rule == .evenOdd ? .evenOdd : .winding)
                 context.setShouldAntialias(true)
             case let .opacity(alpha): context.setAlpha(alpha)
-            case let .beginLayer(alpha, shadow):
+            case let .blend(mode): context.setBlendMode(mode.cgBlendMode)
+            case let .clipToMask(mask, bounds):
+                let (image, device) = try stencil(of: mask, bounds: bounds, in: context)
+                let ctm = context.ctm
+                context.concatenate(ctm.inverted())
+                context.clip(to: device, mask: image)
+                context.concatenate(ctm)
+            case let .beginLayer(alpha, shadow, bounds):
                 context.saveGState()
                 context.setAlpha(alpha)
                 if let shadow {
                     let ctm = context.ctm
-                    context.setShadow(offset: CGSize(width: shadow.offset.x * abs(ctm.a), height: shadow.offset.y * abs(ctm.d) * shadowOffsetYSign),
-                                      blur: shadow.blur * abs(ctm.a), color: shadow.color.cgColor)
+                    // The shadow turns and grows with what casts it, but its offset is in the coordinates of the target.
+                    let flip = ctm.a * ctm.d - ctm.b * ctm.c < 0 ? -1.0 : 1
+                    let x = shadow.offset.x * ctm.a + shadow.offset.y * ctm.c, y = shadow.offset.x * ctm.b + shadow.offset.y * ctm.d
+                    // Bitmaps of our own grow upwards, as the device coordinates.
+                    context.setShadow(offset: CGSize(width: x, height: context === target ? y * flip * shadowOffsetYSign : y),
+                                      blur: shadow.blur * hypot(ctm.a, ctm.b), color: shadow.color.cgColor)
                 }
-                context.beginTransparencyLayer(auxiliaryInfo: nil)
+                if let bounds {
+                    context.beginTransparencyLayer(in: bounds.cgRect, auxiliaryInfo: nil)
+                } else {
+                    context.beginTransparencyLayer(auxiliaryInfo: nil)
+                }
                 scopes.append((.layer, context))
             case let .beginBlend(mode):
                 context.saveGState()
@@ -309,13 +333,34 @@ import ImageIO
     private func beginMask(_ mask: RenderDisplayList, bounds: RenderRect, in parent: CGContext) throws -> BlurFrame {
         let device = deviceBounds(bounds, spread: 0, in: parent, clipsInput: true)
         let stencil = try bitmap(device)
+        try draw(mask, bounds: bounds, over: device, of: parent, in: stencil)
+        guard let image = stencil.makeImage() else { throw RenderError.bitmapCreationFailed }
+        return try beginOffscreen(.mask(image), spread: 0, bounds: bounds, in: parent)
+    }
+
+    /// How opaque a mask is at each device pixel, as the grays of an image to clip with, and where it goes.
+    private func stencil(of mask: RenderDisplayList, bounds: RenderRect, in parent: CGContext) throws -> (CGImage, CGRect) {
+        let device = deviceBounds(bounds, spread: 0, in: parent, clipsInput: true)
+        guard let stencil = CGContext(data: nil, width: Int(device.width), height: Int(device.height), bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: CGImageAlphaInfo.alphaOnly.rawValue)
+        else { throw RenderError.bitmapCreationFailed }
+        try draw(mask, bounds: bounds, over: device, of: parent, in: stencil)
+        guard let provider = stencil.makeImage()?.dataProvider,
+              let image = CGImage(width: stencil.width, height: stencil.height, bitsPerComponent: 8, bitsPerPixel: 8,
+                                  bytesPerRow: stencil.bytesPerRow, space: CGColorSpaceCreateDeviceGray(),
+                                  bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.none.rawValue), provider: provider,
+                                  decode: nil, shouldInterpolate: false, intent: .defaultIntent)
+        else { throw RenderError.bitmapCreationFailed }
+        return (image, device)
+    }
+
+    private func draw(_ mask: RenderDisplayList, bounds: RenderRect, over device: CGRect, of parent: CGContext,
+                      in stencil: CGContext) throws {
         stencil.translateBy(x: -device.minX, y: -device.minY)
         stencil.concatenate(parent.ctm)
         stencil.translateBy(x: bounds.x, y: bounds.y)
         do { try render(mask, in: stencil) }
         catch RenderError.imageUnavailable { /* Missing images contribute transparent mask pixels. */ }
-        guard let image = stencil.makeImage() else { throw RenderError.bitmapCreationFailed }
-        return try beginOffscreen(.mask(image), spread: 0, bounds: bounds, in: parent)
     }
 
     /// Opens an offscreen bitmap that covers the input in device pixels.
@@ -341,7 +386,7 @@ import ImageIO
     private func bitmap(_ device: CGRect) throws -> CGContext {
         guard device.width.isFinite, device.height.isFinite, device.width <= 32768, device.height <= 32768,
               let bitmap = CGContext(data: nil, width: Int(device.width), height: Int(device.height),
-                                      bitsPerComponent: 8, bytesPerRow: 0, space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                      bitsPerComponent: 8, bytesPerRow: 0, space: effectColorSpace,
                                       bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
             throw RenderError.bitmapCreationFailed
         }
@@ -355,6 +400,7 @@ import ImageIO
             source.saveGState()
             source.concatenate(source.ctm.inverted())
             source.setBlendMode(.destinationIn)
+            source.setAlpha(1)
             source.draw(stencil, in: CGRect(x: 0, y: 0, width: source.width, height: source.height))
             source.restoreGState()
         }
@@ -383,12 +429,14 @@ import ImageIO
             else { return }
             destination = output.extent.integral.intersection(frame.parent.boundingBoxOfClipPath.applying(frame.parent.ctm).integral)
             guard !destination.isEmpty, destination.width <= 32768, destination.height <= 32768,
-                  let projected = Self.sRGBContext.createCGImage(output, from: destination) else { return }
+                  let projected = valueContext.createCGImage(output, from: destination, format: .RGBA8,
+                                                              colorSpace: effectColorSpace) else { return }
             result = projected
             filter = nil
         }
         if let filter, let output = filter.outputImage?.cropped(to: input.extent),
-           let filtered = context(for: frame.filter).createCGImage(output, from: input.extent) {
+           let filtered = valueContext.createCGImage(output, from: input.extent, format: .RGBA8,
+                                                                   colorSpace: effectColorSpace) {
             result = filtered
         }
         let parent = frame.parent
@@ -423,16 +471,16 @@ import ImageIO
         return CIFilter(name: "CIPerspectiveTransform", parameters: parameters)?.outputImage
     }
 
-    private static let blurContext = CIContext(options: [.useSoftwareRenderer: false])
-    /// Color matrices act on the sRGB values themselves, not on linear light.
-    private static let sRGBContext = CIContext(options: [
-        .useSoftwareRenderer: false, .workingColorSpace: CGColorSpace(name: CGColorSpace.sRGB)!,
-    ])
+    private static var valueContexts: [(space: CGColorSpace, context: CIContext)] = []
 
-    private func context(for filter: Filter) -> CIContext {
-        if case .colorMatrix = filter { return Self.sRGBContext }
-        return Self.blurContext
+    /// The effects act on the values of the colors themselves, not on linear light.
+    private var valueContext: CIContext {
+        if let known = Self.valueContexts.first(where: { $0.space == effectColorSpace }) { return known.context }
+        let new = CIContext(options: [.useSoftwareRenderer: false, .workingColorSpace: effectColorSpace])
+        Self.valueContexts = Self.valueContexts.suffix(3) + [(effectColorSpace, new)]
+        return new
     }
+
 
     /// Creates a transparent sRGB bitmap. Its logical size stays fixed when scale changes.
     public func image(_ list: RenderDisplayList, width: Double, height: Double, scale: Double = 1) throws -> CGImage {
@@ -460,9 +508,18 @@ import ImageIO
             let gradient = try gradient(stops)
             context.drawLinearGradient(gradient, start: start.cgPoint, end: end.cgPoint,
                                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
-        case let .radialGradient(stops, center, start, end):
-            guard start.isFinite, end.isFinite, start >= 0, end > start else { throw RenderError.invalidGradient }
+        case let .radialGradient(stops, center, start, end, heightScale):
+            guard start.isFinite, end.isFinite, start >= 0, end > start, heightScale.isFinite, heightScale > 0 else {
+                throw RenderError.invalidGradient
+            }
             let gradient = try gradient(stops)
+            context.saveGState()
+            defer { context.restoreGState() }
+            if heightScale != 1 {
+                context.translateBy(x: 0, y: center.y)
+                context.scaleBy(x: 1, y: heightScale)
+                context.translateBy(x: 0, y: -center.y)
+            }
             context.drawRadialGradient(gradient, startCenter: center.cgPoint, startRadius: start,
                                        endCenter: center.cgPoint, endRadius: end,
                                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
@@ -602,6 +659,28 @@ import ImageIO
         drawControlDirect(control, in: rect, context: context)
     }
 
+    /// Draws the bezel of a button with `draw`, which is shaded when the button is on in a window that is not key: AppKit
+    /// only draws it so in a window of the screen.
+    private func shadingIfInactive(_ control: RenderControl, in rect: RenderRect, context: CGContext, draw: () -> Void) {
+        guard control.isOn, control.isEnabled, !control.isActive else { return draw() }
+        context.saveGState()
+        defer { context.restoreGState() }
+        if control.isDark {
+            // There the bezel is a veil of white, twice as thick when the button is on.
+            draw()
+            draw()
+            context.setAlpha(0.46)
+            draw()
+        } else {
+            context.beginTransparencyLayer(auxiliaryInfo: nil)
+            draw()
+            context.setBlendMode(.sourceAtop)
+            context.setFillColor(gray: 0, alpha: 0.1)
+            context.fill(CGRect(x: rect.x - 8, y: rect.y - 8, width: rect.width + 16, height: rect.height + 16))
+            context.endTransparencyLayer()
+        }
+    }
+
     private func drawControlDirect(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0 else { return }
         let appearance = NSAppearance(named: control.isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
@@ -612,37 +691,50 @@ import ImageIO
         // A view outside any window draws as in the key window; one in a window that is not key, as inactive.
         let view = control.isActive ? ControlCanvas.active : ControlCanvas.inactive
         appearance.performAsCurrentDrawingAppearance {
+            // Only one of its bezels grows with what is in it.
+            let isTall = control.kind == .pushButton && rect.height > control.size.pushButtonHeight
             switch control.kind {
-            case .pushButton where control.isProminent:
-                // A prominent button has the accent, or its tint, as the color of its bezel: the cell of a button
-                // keeps that color, which a cell alone has no place for.
+            case .pushButton:
+                // A prominent button has the accent, or its tint, as the color of its bezel, and one that is on, a bezel
+                // of its own: the cell of a button keeps that color, which a cell alone has no place for.
                 let button = NSButton(title: "", target: nil, action: nil)
-                button.bezelStyle = .push
+                button.setIsOn(control)
+                button.bezelStyle = isTall ? .flexiblePush : .push
                 button.controlSize = control.size.appKit
                 button.isEnabled = control.isEnabled
-                button.bezelColor = control.tint.map {
-                    NSColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: $0.alpha)
-                } ?? .controlAccentColor
+                if control.isProminent {
+                    button.bezelColor = control.tint.map {
+                        NSColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: $0.alpha)
+                    } ?? .controlAccentColor
+                }
                 guard let cell = button.cell as? NSButtonCell else { return }
                 cell.isHighlighted = control.isPressed
-                let margins = control.size.pushButtonMargins
-                let frame = NSRect(x: rect.x - margins.horizontal, y: rect.y + margins.top,
-                                   width: rect.width + 2 * margins.horizontal, height: rect.height)
-                view.addSubview(button)
-                defer { button.removeFromSuperview() }
-                cell.drawBezel(withFrame: frame, in: view)
-            case .pushButton:
-                let cell = NSButtonCell(textCell: "")
-                cell.bezelStyle = .push
-                cell.controlSize = control.size.appKit
-                cell.isEnabled = control.isEnabled
-                cell.isHighlighted = control.isPressed
-                if control.isProminent { cell.keyEquivalent = "\r" }
                 // The cell keeps margins around its bezel: the rectangle is where the bezel itself goes.
                 let margins = control.size.pushButtonMargins
-                let frame = NSRect(x: rect.x - margins.horizontal, y: rect.y + margins.top,
-                                   width: rect.width + 2 * margins.horizontal, height: rect.height)
-                cell.drawBezel(withFrame: frame, in: view)
+                let frame = isTall ? control.size.tallButtonFrame(rect)
+                    : NSRect(x: rect.x - margins.horizontal, y: rect.y + margins.top,
+                             width: rect.width + 2 * margins.horizontal, height: rect.height)
+                view.addSubview(button)
+                defer { button.removeFromSuperview() }
+                shadingIfInactive(control, in: rect, context: context) { cell.drawBezel(withFrame: frame, in: view) }
+            case .circularButton:
+                let button = NSButton(title: "", target: nil, action: nil)
+                button.setIsOn(control)
+                button.bezelStyle = .circular
+                button.controlSize = control.size.appKit
+                button.isEnabled = control.isEnabled
+                if control.isProminent {
+                    button.bezelColor = control.tint.map {
+                        NSColor(srgbRed: $0.red, green: $0.green, blue: $0.blue, alpha: $0.alpha)
+                    } ?? .controlAccentColor
+                }
+                guard let cell = button.cell as? NSButtonCell else { return }
+                cell.isHighlighted = control.isPressed
+                view.addSubview(button)
+                defer { button.removeFromSuperview() }
+                // The cell keeps three points around the circle.
+                let frame = NSRect(x: rect.x - 3, y: rect.y - 3, width: rect.width + 6, height: rect.height + 6)
+                shadingIfInactive(control, in: rect, context: context) { cell.drawBezel(withFrame: frame, in: view) }
             case .checkbox, .radio:
                 let cell = NSButtonCell(textCell: "")
                 cell.setButtonType(control.kind == .radio ? .radio : .switch)
@@ -726,14 +818,13 @@ import ImageIO
                     segmented.selectedSegment = min(control.selectedSegment, count - 1)
                 }
                 let margins = control.size.segmentedMargins
-                let targetSum = max(Double(count), rect.width - margins.widthOverhead)
-                let rawWidths = control.segmentWidths.count == count
+                let widths = control.segmentWidths.count == count
                     ? control.segmentWidths
-                    : Array(repeating: targetSum / Double(count), count: count)
-                let rawSum = max(0.001, rawWidths.reduce(0, +))
-                let scale = targetSum / rawSum
+                    : Array(repeating: ((rect.width + 1 - 2 * margins.ends) / Double(count)).rounded(.down), count: count)
                 for index in 0..<count {
-                    segmented.setWidth(max(1, rawWidths[index] * scale), forSegment: index)
+                    // A cell adds the line to a segment, and three and two points to those at the ends.
+                    let atEnds = (index == 0 ? 1.0 : 0) + (index == count - 1 ? 1 : 0)
+                    segmented.setWidth(max(1, widths[index] - 1 + atEnds * (margins.left + margins.ends - 3)), forSegment: index)
                 }
                 guard let cell = segmented.cell as? NSSegmentedCell else { return }
                 let frame = NSRect(x: rect.x - margins.left, y: rect.y + margins.top,
@@ -766,86 +857,94 @@ import ImageIO
         }
     }
 
-    /// Draws the bezel of a line text field with the colors measured from SwiftUI on the Mac. A real NSTextField leaves
-    /// only its shadow outside an on screen window, so the bezel is drawn by hand: in the light appearance a white field
-    /// sunk in a one point border, darker at the bottom; in the dark one a flat translucent field with a shadow at the
-    /// top and a lighter bottom edge.
+    /// Draws the bezel of a line text field with the colors measured from SwiftUI on the Mac over five backgrounds. A real
+    /// NSTextField leaves only its shadow outside an on screen window, so the bezel is drawn by hand: in the light
+    /// appearance a white field inside a shadow, darker at the bottom; in the dark one a translucent field with a line
+    /// around, a shadow at the top and a lighter bottom edge. What is around it leaves a point free at its sides.
     private func drawTextField(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
-        let x = rect.x, y = rect.y, w = rect.width, h = rect.height
-        func shade(_ value: Double, alpha: Double = 1) -> CGColor {
-            CGColor(srgbRed: value / 255, green: value / 255, blue: value / 255, alpha: alpha)
+        let isRounded = control.kind == .textFieldRounded, isEnabled = control.isEnabled
+        let corner: Double = switch control.size {
+        case .mini: 3
+        case .small: 4
+        case .regular: 5
+        case .large: 6
         }
-        func fill(_ x: Double, _ y: Double, _ width: Double, _ height: Double, _ color: CGColor) {
+        func shade(_ value: Double, _ alpha: Double) -> CGColor {
+            CGColor(srgbRed: value, green: value, blue: value, alpha: alpha)
+        }
+        func outline(_ rect: CGRect, radius: Double) -> CGPath {
+            let radius = isRounded ? max(0, min(radius, rect.width / 2, rect.height / 2)) : 0
+            return CGPath(roundedRect: rect, cornerWidth: radius, cornerHeight: radius, transform: nil)
+        }
+        func fill(_ paths: CGPath..., with color: CGColor) {
+            for path in paths { context.addPath(path) }
             context.setFillColor(color)
-            context.fill(CGRect(x: x, y: y, width: width, height: height))
+            context.fillPath(using: .evenOdd)
         }
-        if control.isDark && control.kind == .textFieldRounded {
-            let radius = min(5.0, min(w, h) / 2)
-            let outer = CGRect(x: x, y: y, width: w, height: h)
-            let fillPath = CGPath(roundedRect: outer, cornerWidth: radius, cornerHeight: radius, transform: nil)
-            context.saveGState()
-            context.addPath(fillPath)
-            context.clip()
-            context.setFillColor(shade(255, alpha: control.isEnabled ? 0.065 : 0.035))
-            context.fill(outer)
-            for (row, alpha) in [(0.0, 0.10), (1.0, 0.055), (2.0, 0.015)] {
-                fill(x, y + row, w, 1, shade(0, alpha: alpha))
-            }
-            context.restoreGState()
-            let strokeRect = outer.insetBy(dx: 0.5, dy: 0.5)
-            let strokeRadius = max(0, radius - 0.5)
-            let strokePath = CGPath(roundedRect: strokeRect, cornerWidth: strokeRadius, cornerHeight: strokeRadius, transform: nil)
-            context.addPath(strokePath)
-            context.setStrokeColor(shade(255, alpha: control.isEnabled ? 0.20 : 0.10))
-            context.setLineWidth(1)
-            context.strokePath()
-        } else if control.isDark {
-            fill(x, y, w, h, shade(255, alpha: 0.05))
-            for (row, alpha) in [(0.0, 0.08), (1.0, 0.055), (2.0, 0.013)] {
-                fill(x, y + row, w, 1, shade(0, alpha: alpha))
-            }
-            fill(x, y, 1, h, shade(0, alpha: 0.013))
-            fill(x + w - 1, y, 1, h, shade(0, alpha: 0.013))
-            fill(x, y + h - 1, w, 1, shade(255, alpha: 0.22))
-        } else if control.kind == .textFieldRounded {
-            // A white field with rounded corners inside a soft border: exact rows and columns, with the
-            // antialiasing of its corners from four arcs of the border.
-            context.setFillColor(shade(control.isEnabled ? 255 : 246))
-            context.fill(CGRect(x: x + 1, y: y + 1, width: w - 2, height: h - 2))
-            let radius = 4.0
-            let border = control.isEnabled ? 0.0805 : 0.021
-            let corners = [(x + radius + 0.5, y + radius + 0.5, Double.pi, 1.5 * Double.pi),
-                           (x + w - radius - 0.5, y + radius + 0.5, 1.5 * Double.pi, 2 * Double.pi),
-                           (x + w - radius - 0.5, y + h - radius - 0.5, 0.0, 0.5 * Double.pi),
-                           (x + radius + 0.5, y + h - radius - 0.5, 0.5 * Double.pi, Double.pi)]
-            for (centerX, centerY, start, end) in corners {
-                let path = CGMutablePath()
-                path.addArc(center: CGPoint(x: centerX, y: centerY), radius: radius,
-                            startAngle: start, endAngle: end, clockwise: false)
-                context.addPath(path)
-                context.setStrokeColor(shade(0, alpha: border))
-                context.setLineWidth(1)
-                context.strokePath()
-            }
-            fill(x + 5, y, w - 10, 1, shade(0, alpha: border))
-            fill(x + 3, y + h - 1, w - 6, 1, shade(0, alpha: control.isEnabled ? 0.2373 : 0.106))
-            fill(x, y + 5, 1, h - 10, shade(0, alpha: border))
-            fill(x + w - 1, y + 5, 1, h - 10, shade(0, alpha: border))
-        } else {
-            // The border is translucent black: over the window background it reads 217, and it takes the hue of
-            // whatever is behind the field.
-            let border: Double = control.isEnabled ? 0.0805 : 0.021
-            let bottom: Double = control.isEnabled ? 0.2373 : 0.106
-            fill(x + 1, y + 1, w - 2, h - 2, shade(control.isEnabled ? 255 : 246))
-            fill(x + 1, y, w - 2, 1, shade(0, alpha: border))
-            fill(x + 1, y + h - 1, w - 2, 1, shade(0, alpha: bottom))
-            fill(x, y + 1, 1, h - 2, shade(0, alpha: border))
-            fill(x + w - 1, y + 1, 1, h - 2, shade(0, alpha: border))
-            // The corners are barely rounded: their pixel takes a lighter wash of the border.
-            if control.isEnabled {
-                for corner in [(x, y), (x + w - 1, y), (x, y + h - 1), (x + w - 1, y + h - 1)] {
-                    fill(corner.0, corner.1, 1, 1, shade(0, alpha: 0.047))
+        let outer = CGRect(x: rect.x, y: rect.y, width: rect.width, height: rect.height)
+        guard control.isDark else {
+            let field = outer.insetBy(dx: 1, dy: 1), white = outline(field, radius: corner)
+            let border = isEnabled ? 0.079 : 0.02, bottom = isEnabled ? 0.24 : 0.107
+            if isRounded {
+                fill(outline(outer, radius: corner + 1), white, with: shade(0, border))
+                // The shadow is the field again, a point lower.
+                context.saveGState()
+                context.addRect(outer.insetBy(dx: -1, dy: -1))
+                context.addPath(white)
+                context.clip(using: .evenOdd)
+                fill(outline(field.offsetBy(dx: 0, dy: 1), radius: corner), with: shade(0, 1 - (1 - bottom) / (1 - border)))
+                context.restoreGState()
+            } else {
+                context.setFillColor(shade(0, border))
+                context.fill([CGRect(x: field.minX, y: outer.minY, width: field.width, height: 1),
+                              CGRect(x: outer.minX, y: field.minY, width: 1, height: field.height),
+                              CGRect(x: field.maxX, y: field.minY, width: 1, height: field.height)])
+                context.setFillColor(shade(0, bottom))
+                context.fill(CGRect(x: field.minX, y: field.maxY, width: field.width, height: 1))
+                // The corners are barely rounded: their pixel takes a lighter wash of the border.
+                context.setFillColor(shade(0, isEnabled ? 0.047 : 0.012))
+                for x in [outer.minX, field.maxX] {
+                    for y in [outer.minY, field.maxY] { context.fill(CGRect(x: x, y: y, width: 1, height: 1)) }
                 }
+            }
+            fill(white, with: shade(1, isEnabled ? 1 : 0.502))
+            return
+        }
+        // All of a disabled one is drawn fainter.
+        context.saveGState()
+        defer { context.restoreGState() }
+        context.setAlpha(isEnabled ? 1 : 0.455)
+        context.beginTransparencyLayer(in: outer, auxiliaryInfo: nil)
+        defer { context.endTransparencyLayer() }
+        let field = outer.insetBy(dx: 1, dy: 0), all = outline(field, radius: corner)
+        func rows(_ from: Double, _ amounts: [Double], step: Double, in place: CGRect, _ value: Double) {
+            for (index, amount) in amounts.enumerated() {
+                context.setFillColor(shade(value, amount))
+                context.fill(CGRect(x: place.minX, y: from + step * Double(index), width: place.width, height: 1))
+            }
+        }
+        context.addPath(all)
+        context.clip()
+        context.setFillColor(shade(1, 0.051))
+        context.fill(field)
+        let top = Double(field.minY), last = Double(field.maxY) - 1
+        // The shadow of the top.
+        rows(top + 1, [0.056, 0.013], step: 1, in: field, 0)
+        // The line around, darker at the top and white at the bottom.
+        context.addPath(all)
+        context.addPath(outline(field.insetBy(dx: 1, dy: 1), radius: corner - 1))
+        context.clip(using: .evenOdd)
+        let shadow = isRounded ? [0.097, 0.03, 0.06, 0.063, 0.042, 0.025] : [0.097, 0.028, 0.045]
+        let light = isRounded ? [0.219, 0.219, 0.219, 0.17, 0.092, 0.063] : [0.219]
+        rows(top, shadow, step: 1, in: field, 0)
+        rows(top, isRounded ? [0.103, 0.08, 0.08, 0.09, 0.07, 0.061] : [0.103], step: 1, in: field, 1)
+        rows(last, light, step: -1, in: field, 1)
+        let start = top + (isRounded ? 6 : 1), end = last - Double(light.count) + 1
+        if end > start {
+            let middle = CGRect(x: field.minX, y: start, width: field.width, height: end - start)
+            for (value, amount) in [(0.0, 0.0123), (1.0, 0.058)] {
+                context.setFillColor(shade(value, amount))
+                context.fill(middle)
             }
         }
     }
@@ -863,7 +962,7 @@ import ImageIO
         case .checkbox:
             shape = bounds
             radius = min(rect.width, rect.height) * 0.22
-        case .radio:
+        case .radio, .circularButton:
             shape = bounds
             radius = min(rect.width, rect.height) / 2
         case .switch:
@@ -928,13 +1027,8 @@ import ImageIO
         let resolvedColor = textColorResolver(text.color)
         let color = resolvedColor.cgColor
         func build() -> CachedTextLayout {
-            var layout = RenderTextLayout(text, color: color, resolve: textColorResolver)
-            var width = rect.width
-            if text.minimumScaleFactor < 1 || text.allowsTightening {
-                layout = RenderTextLayout.fitted(text, width: width, color: color).0
-            } else if rect.height < text.fontSize * 1.5, text.lineLimit != 1 {
-                width = max(width, ceil(layout.naturalWidth))
-            }
+            let (layout, width) = RenderTextLayout.placed(text, width: rect.width, height: rect.height, color: color,
+                                                          resolve: textColorResolver)
             return CachedTextLayout(layout, width: width)
         }
         // The colors of the parts depend on the appearance too.
@@ -961,7 +1055,9 @@ import ImageIO
         context.translateBy(x: rect.x, y: rect.y)
         context.scaleBy(x: 1, y: -1)
         context.textMatrix = .identity
-        found.layout.draw(found.lines, in: context, color: textColorResolver(text.color).cgColor)
+        found.layout.draw(found.lines, in: context, color: textColorResolver(text.color).cgColor) { paint, context in
+            try? draw(paint, in: context)
+        }
         context.restoreGState()
     }
 
@@ -1010,6 +1106,7 @@ import ImageIO
         let tint: RenderColor?
         let mode: RenderSymbolMode
         let weight: Double?
+        let scale: RenderSymbolScale
         let variableValue: Double?
         let width: Int
         let height: Int
@@ -1018,6 +1115,82 @@ import ImageIO
     }
 
     @MainActor private static var symbolImageCache: [SymbolCacheKey: CGImage] = [:]
+
+    private struct OutlineKey: Hashable {
+        let model: SymbolModel.Key
+        let tint: RenderColor
+        let place: [Int32]
+    }
+
+    private nonisolated static let outlineLock = NSLock()
+    private nonisolated(unsafe) static var outlineCache: [OutlineKey: CGImage] = [:]
+
+    /// A symbol drawn for the very pixels it falls on, and where that image goes: in the space of the context, or in the
+    /// pixels of the device for one that is turned.
+    private nonisolated static func symbol(_ image: RenderImage, in rect: RenderRect, context: CGContext,
+                                           resolvingColors resolved: (RenderColor) -> RenderColor) -> (CGImage, RenderRect, isInPixels: Bool)? {
+        guard let part = image.symbolInk, image.slices == nil,
+              case let .systemSymbol(name, _, tint, mode) = image.source else { return nil }
+        let ink = CGRect(x: rect.x + part.x * rect.width, y: rect.y + part.y * rect.height,
+                         width: part.width * rect.width, height: part.height * rect.height)
+        let matrix = context.ctm
+        let scale = CGSize(width: hypot(matrix.a, matrix.b), height: hypot(matrix.c, matrix.d))
+        let pixels = CGSize(width: ink.width * scale.width, height: ink.height * scale.height)
+        guard pixels.width > 0, pixels.height > 0, pixels.width < 4096, pixels.height < 4096 else { return nil }
+        let color = resolved(tint ?? .black)
+        let colors: RenderSymbolMode = if case let .palette(all) = mode { .palette(all.map(resolved)) } else { mode }
+        let model = SymbolModel.Key(name: name, weight: image.symbolWeight ?? 400, scale: image.symbolScale, variableValue: image.symbolVariableValue,
+                                    colors: colors, tint: mode == .hierarchical || mode == .multicolor ? color : nil, isDark: image.isDark)
+        // Places closer than a part of a pixel nobody tells apart share their image.
+        func step(_ value: Double) -> Int32 { Int32((value * 32).rounded()) }
+        func drawn(_ place: [Int32], _ draw: (SymbolModel) -> CGImage?) -> CGImage? {
+            let key = OutlineKey(model: model, tint: color, place: place)
+            outlineLock.lock()
+            defer { outlineLock.unlock() }
+            if let known = Self.outlineCache[key] { return known }
+            guard var source = SymbolModel.model(for: model) else { return nil }
+            if !source.suffices(pixels), let large = source.enlarged(model, for: pixels) { source = large }
+            guard let made = draw(source) else { return nil }
+            if Self.outlineCache.count >= 512 { Self.outlineCache.removeAll(keepingCapacity: true) }
+            Self.outlineCache[key] = made
+            return made
+        }
+        guard matrix.b == 0, matrix.c == 0 else {
+            let bounds = ink.applying(matrix).insetBy(dx: 0.01, dy: 0.01).integral
+            let origin = CGPoint(x: ink.minX, y: ink.minY).applying(matrix)
+            let corner = CGPoint(x: origin.x - bounds.minX, y: origin.y - bounds.minY)
+            let across = CGVector(dx: matrix.a * ink.width, dy: matrix.b * ink.width)
+            let down = CGVector(dx: matrix.c * ink.height, dy: matrix.d * ink.height)
+            guard let turned = drawn([corner.x, corner.y, across.dx, across.dy, down.dx, down.dy].map { step($0) }, {
+                $0.image(corner: corner, across: across, down: down, width: Int(bounds.width), height: Int(bounds.height), tint: color)
+            }) else { return nil }
+            return (turned, RenderRect(x: bounds.minX, y: bounds.minY, width: bounds.width, height: bounds.height), true)
+        }
+        /// The part of a pixel before the outline, along an axis of the context that may go against the one of the device.
+        func start(_ from: Double, _ factor: Double, _ offset: Double) -> Double {
+            let place = from * factor + offset
+            return factor > 0 ? place - place.rounded(.down) : place.rounded(.up) - place
+        }
+        let place = [step(start(ink.minX, matrix.a, matrix.tx)), step(start(ink.minY, matrix.d, matrix.ty)),
+                     max(1, step(pixels.width)), max(1, step(pixels.height))]
+        let outline = CGRect(x: Double(place[0]) / 32, y: Double(place[1]) / 32, width: Double(place[2]) / 32, height: Double(place[3]) / 32)
+        let width = (outline.maxX - 0.01).rounded(.up), height = (outline.maxY - 0.01).rounded(.up)
+        guard let upright = drawn(place, { $0.image(ink: outline, width: Int(width), height: Int(height), tint: color) }) else { return nil }
+        return (upright, RenderRect(x: ink.minX - outline.minX / scale.width, y: ink.minY - outline.minY / scale.height,
+                                    width: width / scale.width, height: height / scale.height), false)
+    }
+
+    /// Draws a symbol of colors already resolved in a rectangle whose y axis goes down.
+    nonisolated static func draw(_ image: RenderImage, in rect: CGRect, in context: CGContext) {
+        guard let (drawn, place, isInPixels) = symbol(image, in: RenderRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height),
+                                                      context: context, resolvingColors: { $0 }) else { return }
+        context.saveGState()
+        if isInPixels { context.concatenate(context.ctm.inverted()) }
+        context.translateBy(x: place.x, y: place.y + place.height)
+        context.scaleBy(x: 1, y: -1)
+        context.draw(drawn, in: CGRect(x: 0, y: 0, width: place.width, height: place.height))
+        context.restoreGState()
+    }
 
     /// Resolves images that can be drawn at any size for the pixels `size` covers in `context`.
     private func resolve(_ image: RenderImage, size: RenderRect, in context: CGContext) -> CGImage? {
@@ -1059,6 +1232,7 @@ import ImageIO
                 tint: resolvedTint,
                 mode: mode,
                 weight: weight,
+                scale: image.symbolScale,
                 variableValue: image.symbolVariableValue,
                 width: Int((size.width * 4).rounded()),
                 height: Int((size.height * 4).rounded()),
@@ -1073,7 +1247,7 @@ import ImageIO
                 return NSColor(srgbRed: resolved.red, green: resolved.green, blue: resolved.blue, alpha: resolved.alpha)
             }
             var configuration = NSImage.SymbolConfiguration(
-                pointSize: pointSize, weight: RenderTextLayout.nsWeight(weight ?? 400))
+                pointSize: pointSize, weight: RenderTextLayout.nsWeight(weight ?? 400), scale: image.symbolScale.native)
             switch mode {
             case .monochrome: break
             case .hierarchical:
@@ -1181,6 +1355,15 @@ private final class ControlCanvas: NSView {
     @MainActor static var inactive: ControlCanvas { inactiveWindow.contentView as! ControlCanvas }
 }
 
+extension NSButton {
+    /// Makes it stay down, as the toggle that `control` is. In a window that is not key it is only shaded.
+    fileprivate func setIsOn(_ control: RenderControl) {
+        guard control.isOn, control.isActive || !control.isEnabled else { return }
+        setButtonType(.pushOnPushOff)
+        state = .on
+    }
+}
+
 extension RenderControl.Size {
     var appKit: NSControl.ControlSize {
         switch self {
@@ -1217,12 +1400,29 @@ extension RenderControl.Size {
         }
     }
 
+    /// The height of a push button whose label fits in it.
+    var pushButtonHeight: Double {
+        switch self {
+        case .mini: 13
+        case .small: 16
+        case .regular: 20
+        case .large: 28
+        }
+    }
+
+    /// The frame for the cell of a taller push button to draw its bezel in `rect`.
+    func tallButtonFrame(_ rect: RenderRect) -> NSRect {
+        let isMini = self == .mini
+        return NSRect(x: rect.x - (isMini ? 2 : 3), y: rect.y - (isMini ? 2 : 3),
+                      width: rect.width + (isMini ? 4 : 6), height: rect.height + (isMini ? 4 : 7))
+    }
+
     /// How far an `NSPopUpButtonCell` insets its bezel inside the frame it is given.
     var popupMargins: (left: Double, right: Double, top: Double) {
         switch self {
         case .mini: (2, 3, 1)
-        case .small: (3, 3, 1)
-        case .regular: (3, 3, 2)
+        case .small: (3, 4, 1)
+        case .regular: (3, 4, 2)
         case .large: (5, 5, 0)
         }
     }
@@ -1238,12 +1438,12 @@ extension RenderControl.Size {
     }
 
     /// How far an `NSSegmentedCell` insets its track and adds width overhead beyond the sum of segment widths.
-    var segmentedMargins: (left: Double, top: Double, widthOverhead: Double) {
+    /// `ends` is the room the large ones have before the first segment and after the last one.
+    var segmentedMargins: (left: Double, top: Double, ends: Double) {
         switch self {
-        case .mini: (1, 0, 6)
-        case .small: (2, 0, 4)
-        case .regular: (2, 0, 4)
-        case .large: (5, 0, -2)
+        case .mini: (1, 0, 0)
+        case .small, .regular: (2, 0, 0)
+        case .large: (5, 0, 3)
         }
     }
 }

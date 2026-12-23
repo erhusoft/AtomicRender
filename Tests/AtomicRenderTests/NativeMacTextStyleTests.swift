@@ -76,6 +76,16 @@ private func inkedRows(_ image: CGImage) throws -> [Int] {
         #expect(NativeMacRenderer.size(of: spaced, width: 80).height > free.height + 10)
     }
 
+    /// The sizes SwiftUI gives the same text cut at one, two and three lines, and whole.
+    @Test(arguments: [(16.0, 120.0, [19.0, 38, 57, 152]), (16, 200, [19, 38, 57, 95]), (13, 200, [16, 32, 48, 64]), (13, 333, [16, 32, 48, 48])])
+    func aCutTextIsAsHighAsItsLines(size: Double, width: Double, heights: [Double]) {
+        let string = "Una frase bastante larga para que ocupe varias líneas y se corte donde diga el límite, sin más que decir en ella"
+        for (limit, height) in zip([1, 2, 3, nil] as [Int?], heights) {
+            var text = RenderText(string, fontSize: size); text.lineLimit = limit
+            #expect(Double(NativeMacRenderer.size(of: text, width: width).height) == height, "límite \(limit ?? 0)")
+        }
+    }
+
     @Test func anUnderlineDrawsBelowTheLettersAndALimitDropsTheLinesAfterIt() throws {
         let plain = try inkedRows(image(RenderText("aaaa", fontSize: 20)))
         var underlined = RenderText("aaaa", fontSize: 20); underlined.isUnderlined = true

@@ -1,12 +1,12 @@
 /// Coordinates are logical points, with the origin at the top left and positive y downward.
-public struct RenderPoint: Equatable, Sendable {
+public struct RenderPoint: Hashable, Sendable {
     public var x: Double
     public var y: Double
 
     public init(x: Double, y: Double) { self.x = x; self.y = y }
 }
 
-public struct RenderRect: Equatable, Sendable {
+public struct RenderRect: Hashable, Sendable {
     public var x: Double
     public var y: Double
     public var width: Double

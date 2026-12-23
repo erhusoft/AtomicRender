@@ -11,48 +11,86 @@ struct RenderTextLayout {
     private let metrics: RenderLineMetrics
     /// The metrics of the parts with a font or an offset of their own.
     private var partMetrics: [(range: Range<Int>, metrics: RenderLineMetrics)] = []
-    private let attributes: [NSAttributedString.Key: Any]
+    private let source: NSAttributedString
 
     /// The parts with a background, an underline or a strikethrough, with the colors to draw them in.
     private(set) var decorations: [(run: RenderTextRun, color: CGColor?)] = []
 
     /// The images among the letters, where their characters are.
-    private var images: [(location: Int, image: InlineImage)] = []
+    private(set) var images: [(location: Int, image: InlineImage)] = []
+    /// The gradients of the letters that have one, which is told by its place here.
+    private var gradients: [RenderTextGradient] = []
+    /// The attribute with that place.
+    private static let gradientKey = NSAttributedString.Key("AtomicRender.Gradient")
 
     /// An image in a line, with its size and how much of it hangs under the baseline.
-    private final class InlineImage {
-        let image: NSImage
+    final class InlineImage {
+        /// What is drawn; a symbol is drawn from its outline instead.
+        let image: NSImage?
+        let symbol: RenderImage?
         let size: CGSize
         let drop: CGFloat
-        /// How much of a symbol's color shows. A symbol set to a color with opacity would apply it twice.
-        var opacity: CGFloat = 1
+        /// Whether it takes the color of the text.
+        let isTinted: Bool
 
         init?(_ given: RenderTextRun.Image, weight: Double, color: NSColor) {
-            var drop: CGFloat = 0
-            var opacity: CGFloat = 1
-            let found: NSImage?
-            switch given.source {
-            case let .systemSymbol(name, pointSize, _, mode):
-                opacity = mode == .multicolor ? 1 : color.alphaComponent
-                let color = color.withAlphaComponent(1)
-                var configuration = NSImage.SymbolConfiguration(pointSize: pointSize, weight: RenderTextLayout.nsWeight(weight))
-                configuration = configuration.applying(mode == .hierarchical ? .init(hierarchicalColor: color)
-                    : mode == .multicolor ? .preferringMulticolor() : .init(paletteColors: [color]))
-                found = NSImage(systemSymbolName: name, accessibilityDescription: nil)?.withSymbolConfiguration(configuration)
-                drop = found?.alignmentRect.origin.y ?? 0
+            if case let .systemSymbol(name, pointSize, _, mode) = given.source {
+                guard let metrics = NativeMacRenderer.symbolMetrics(named: name, pointSize: pointSize, weight: weight, scale: given.scale)
+                else { return nil }
+                let color = color.usingColorSpace(.sRGB) ?? .black
+                let tint = RenderColor(red: color.redComponent, green: color.greenComponent, blue: color.blueComponent, alpha: color.alphaComponent)
+                var symbol = RenderImage(source: .systemSymbol(name, pointSize: pointSize, tint: tint, mode: mode), symbolWeight: weight)
+                symbol.symbolInk = RenderRect(x: metrics.ink.minX / metrics.size.width, y: metrics.ink.minY / metrics.size.height,
+                                              width: metrics.ink.width / metrics.size.width, height: metrics.ink.height / metrics.size.height)
+                symbol.isDark = given.isDark
+                self.symbol = symbol
+                image = nil
+                size = metrics.size
+                drop = metrics.size.height - metrics.baseline
+                isTinted = mode != .multicolor
+                return
+            }
+            let found: NSImage? = switch given.source {
             case let .named(name, bundlePath):
-                found = bundlePath.flatMap(Bundle.init(path:))?.image(forResource: name) ?? NSImage(named: name)
-            case .encoded(let data): found = NSImage(data: data)
-            case .file(let url): found = NSImage(contentsOf: url)
+                bundlePath.flatMap(Bundle.init(path:))?.image(forResource: name) ?? NSImage(named: name)
+            case .encoded(let data): NSImage(data: data)
+            case .file(let url): NSImage(contentsOf: url)
             case .bitmap(let bitmap):
-                found = CFGetTypeID(bitmap.native) == CGImage.typeID
+                CFGetTypeID(bitmap.native) == CGImage.typeID
                     ? NSImage(cgImage: unsafeDowncast(bitmap.native, to: CGImage.self), size: .zero) : nil
+            case .systemSymbol: nil
             }
             guard let found else { return nil }
             image = found
+            symbol = nil
             size = CGSize(width: given.width ?? found.size.width, height: given.height ?? found.size.height)
-            self.drop = drop
-            self.opacity = opacity
+            drop = 0
+            isTinted = false
+        }
+
+        /// Draws the image standing on `baseline`, in a context whose y axis goes up.
+        func draw(x: CGFloat, baseline: CGFloat, opacity: CGFloat = 1, in context: CGContext) {
+            if let symbol {
+                context.saveGState()
+                context.scaleBy(x: 1, y: -1)
+                if !isTinted { context.setAlpha(opacity) }
+                NativeMacRenderer.draw(symbol, in: CGRect(x: x, y: -baseline - size.height + drop, width: size.width, height: size.height),
+                                       in: context)
+                context.restoreGState()
+            } else if let image {
+                NSGraphicsContext.saveGraphicsState()
+                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
+                image.draw(in: CGRect(x: x, y: baseline - drop, width: size.width, height: size.height), from: .zero,
+                           operation: .sourceOver, fraction: opacity)
+                NSGraphicsContext.restoreGraphicsState()
+            }
+        }
+
+        /// Where it paints when it is drawn there.
+        func painted(x: CGFloat, baseline: CGFloat) -> CGRect {
+            let ink = symbol?.symbolInk ?? RenderRect(x: 0, y: 0, width: 1, height: 1)
+            return CGRect(x: x + ink.x * size.width, y: baseline - drop + (1 - ink.y - ink.height) * size.height,
+                          width: ink.width * size.width, height: ink.height * size.height)
         }
 
         /// What keeps its room in the line.
@@ -68,7 +106,38 @@ struct RenderTextLayout {
         }
     }
 
-    init(_ text: RenderText, color: CGColor? = nil, resolve: (RenderColor) -> RenderColor = { $0 }) {
+    /// The attribute that keeps apart the letters of a part of the text with a look of its own.
+    static let partKey = NSAttributedString.Key("AtomicRender.Part")
+
+    /// A part of the text as an attribute: two that look the same are the same.
+    final class Part: NSObject {
+        let run: RenderTextRun
+        private let look: RenderTextRun
+        init(_ run: RenderTextRun) {
+            self.run = run
+            var look = run
+            // Each image is its own.
+            if run.image == nil { (look.location, look.length) = (0, 0) }
+            self.look = look
+        }
+        override var hash: Int { look.hashValue }
+        override func isEqual(_ object: Any?) -> Bool { (object as? Part)?.look == look }
+    }
+
+    /// `text` as it is drawn in a rectangle of that size, and the width its lines are broken at.
+    static func placed(_ text: RenderText, width: Double, height: Double, color: CGColor? = nil, usesContextColor: Bool = false,
+                       resolve: (RenderColor) -> RenderColor = { $0 }) -> (RenderTextLayout, Double) {
+        if text.minimumScaleFactor < 1 || text.allowsTightening {
+            let layout = fitted(text, width: width, color: color).0
+            return (usesContextColor ? RenderTextLayout(layout.text, usesContextColor: true) : layout, width)
+        }
+        let layout = RenderTextLayout(text, color: color, usesContextColor: usesContextColor, resolve: resolve)
+        let holdsOneLine = height < text.fontSize * 1.5 && text.lineLimit != 1 && text.maxHeight == nil
+        return (layout, holdsOneLine ? max(width, ceil(layout.naturalWidth)) : width)
+    }
+
+    /// With `usesContextColor` the letters take the color of the context they are drawn in, part by part.
+    init(_ text: RenderText, color: CGColor? = nil, usesContextColor: Bool = false, resolve: (RenderColor) -> RenderColor = { $0 }) {
         self.text = text
         font = Self.font(for: text)
         if let size = text.lineFontSize {
@@ -89,8 +158,19 @@ struct RenderTextLayout {
             NSAttributedString.Key(kCTParagraphStyleAttributeName as String): paragraph,
         ]
         if let color { attributes[NSAttributedString.Key(kCTForegroundColorAttributeName as String)] = color }
+        if usesContextColor { attributes[NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)] = true }
+        if text.isUnderlined { Self.underline(&attributes, text.underlineStyle) }
         if text.kerning != 0 { attributes[NSAttributedString.Key(kCTKernAttributeName as String)] = text.kerning }
-        self.attributes = attributes
+        // With a gradient the parts are drawn one by one, in the color of the context.
+        let fromContext = NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)
+        let hasGradients = !usesContextColor && (text.gradient != nil || text.runs.contains { $0.gradient != nil })
+        if hasGradients {
+            attributes[fromContext] = true
+            if let gradient = text.gradient {
+                gradients.append(gradient)
+                attributes[Self.gradientKey] = 0
+            }
+        }
         let attributed = NSMutableAttributedString(string: text.string, attributes: attributes)
         let length = (text.string as NSString).length
         for run in text.runs {
@@ -113,11 +193,30 @@ struct RenderTextLayout {
             var changes: [NSAttributedString.Key: Any] = [
                 NSAttributedString.Key(kCTFontAttributeName as String): partFont as CTFont,
             ]
-            partMetrics.append((start..<start + range.length,
-                                RenderLineMetrics(part, font: partFont, offset: run.baselineOffset ?? 0)))
+            if usesContextColor { changes[Self.partKey] = Part(run) }
+            var lines = part
+            if let size = run.lineFontSize { lines.fontSize = size }
+            partMetrics.append((start..<start + range.length, RenderLineMetrics(
+                lines, font: run.lineFontSize == nil ? partFont : Self.font(for: lines), offset: run.baselineOffset ?? 0)))
+            if let isUnderlined = run.isUnderlined {
+                if isUnderlined { Self.underline(&changes, run.underlineStyle) } else {
+                    changes[NSAttributedString.Key(kCTUnderlineStyleAttributeName as String)] = 0
+                }
+            }
             let runColor = run.color.map { resolve($0).cgColor }
             if color != nil, let runColor {
                 changes[NSAttributedString.Key(kCTForegroundColorAttributeName as String)] = runColor
+            }
+            var isGraded = hasGradients && text.gradient != nil
+            if hasGradients {
+                if let gradient = run.gradient {
+                    if !gradients.contains(gradient) { gradients.append(gradient) }
+                    changes[Self.gradientKey] = gradients.firstIndex(of: gradient)!
+                    isGraded = true
+                } else if run.color != nil {
+                    changes[Self.gradientKey] = -1
+                    isGraded = false
+                }
             }
             if let kerning = run.kerning { changes[NSAttributedString.Key(kCTKernAttributeName as String)] = kerning }
             if let offset = run.baselineOffset, offset != 0 {
@@ -125,16 +224,30 @@ struct RenderTextLayout {
             }
             if let given = run.image,
                let image = InlineImage(given, weight: part.weight ?? (part.isBold ? 700 : 400),
-                                       color: (runColor ?? color).flatMap(NSColor.init(cgColor:)) ?? .black) {
+                                       color: isGraded ? .black : (runColor ?? color).flatMap(NSColor.init(cgColor:)) ?? .black) {
                 changes[NSAttributedString.Key(kCTRunDelegateAttributeName as String)] = image.delegate
                 images.append((start, image))
             }
             attributed.addAttributes(changes, range: range)
-            if run.background != nil || run.isUnderlined != nil || run.isStrikethrough != nil {
+            if run.background != nil || run.isStrikethrough != nil {
                 decorations.append((run, runColor ?? color))
             }
         }
+        source = attributed
         setter = CTFramesetterCreateWithAttributedString(attributed)
+    }
+
+    /// Adds the line under the letters, which goes around the parts of them it would cross.
+    private static func underline(_ attributes: inout [NSAttributedString.Key: Any], _ style: RenderText.LineStyle?) {
+        let pattern: CTUnderlineStyleModifiers = switch style?.pattern ?? .solid {
+        case .solid: .patternSolid
+        case .dot: .patternDot
+        case .dash: .patternDash
+        case .dashDot: .patternDashDot
+        case .dashDotDot: .patternDashDotDot
+        }
+        attributes[NSAttributedString.Key(kCTUnderlineStyleAttributeName as String)] = CTUnderlineStyle.single.rawValue | pattern.rawValue
+        if let color = style?.color { attributes[NSAttributedString.Key(kCTUnderlineColorAttributeName as String)] = color.cgColor }
     }
 
     /// Thread-safe font cache avoiding repeated NSFontDescriptor/NSFontManager lookups per frame.
@@ -246,8 +359,20 @@ struct RenderTextLayout {
             CGSize(width: CGFloat.greatestFiniteMagnitude, height: .greatestFiniteMagnitude), nil).width)
     }
 
-    /// Lines, each with its origin, from the top of the text, y down to the baseline.
-    typealias Lines = [(line: CTLine, origin: CGPoint)]
+    /// A line, from the top left corner of the text, y down to its baseline.
+    struct Line {
+        var line: CTLine
+        var origin: CGPoint
+        /// Where its characters start in the text.
+        var start: Int
+        /// How tall the text is up to this line.
+        var bottom: Double
+        /// Whether there is an ellipsis in place of the rest of the text.
+        var isTruncated = false
+        /// The width it is cut at, when not even an ellipsis has room.
+        var cut: Double?
+    }
+    typealias Lines = [Line]
 
     /// Where `lines` are drawn, from the top left corner of the text, y down.
     func ink(of lines: Lines) -> CGRect {
@@ -260,45 +385,145 @@ struct RenderTextLayout {
         }
     }
 
-    /// The lines of the text broken at `width`, with the last one kept under the line limit truncated when more
-    /// follow.
-    func lines(width: Double) -> Lines {
-        let height = 1_000_000.0
-        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: height), transform: nil)
+    /// All the lines of the text broken at `width`, whatever its limits.
+    private func broken(width: Double) -> Lines {
+        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: 1_000_000), transform: nil)
         let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), path, nil)
         let all = CTFrameGetLines(frame) as! [CTLine]
         var origins = [CGPoint](repeating: .zero, count: all.count)
         CTFrameGetLineOrigins(frame, CFRange(location: 0, length: 0), &origins)
-        let kept = min(all.count, max(1, text.lineLimit ?? all.count))
-        var result: [(CTLine, CGPoint)] = []
+        var result: Lines = []
+        result.reserveCapacity(all.count + 1)
         var baseline = 0.0
         var previous: RenderLineMetrics?
-        for index in 0..<kept {
-            var line = all[index]
-            let current = metrics(in: CTLineGetStringRange(line))
+        let scale = text.displayScale
+        func add(_ line: CTLine, x: Double, _ range: CFRange) {
+            let current = metrics(in: range)
             if let previous {
                 baseline += previous == current ? current.pitch : previous.pitch - previous.ascent + current.ascent
             } else {
                 baseline = current.ascent
             }
             previous = current
-            var origin = CGPoint(x: origins[index].x, y: baseline.rounded(.up))
-            if index == kept - 1, kept < all.count || (text.lineLimit == 1 && naturalWidth > width + 1) {
-                line = truncated(from: CTLineGetStringRange(line).location, width: width)
-                let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
-                origin.x = switch text.alignment {
-                case .leading: 0
-                case .center: (width - lineWidth) / 2
-                case .trailing: width - lineWidth
-                }
-            }
-            result.append((line, origin))
+            // A line stands on a whole pixel, and leaves the next one where it would be without that.
+            let y = (baseline * scale - 1e-6).rounded(.up) / scale
+            result.append(Line(line: line, origin: CGPoint(x: x, y: y), start: range.location, bottom: baseline + current.descent))
+        }
+        for (line, x) in withoutLoneWords(zip(all, origins).map { ($0, $1.x) }, width: width) { add(line, x: x, CTLineGetStringRange(line)) }
+        // A line starts after a break even when nothing follows.
+        if text.string.hasSuffix("\n") {
+            let x: Double = switch text.alignment { case .leading: 0; case .center: width / 2; case .trailing: width }
+            add(CTLineCreateWithAttributedString(NSAttributedString()), x: x, CFRange(location: source.length, length: 0))
         }
         return result
     }
 
+    /// Where the words of `string` within `range` start.
+    private static func words(in string: NSString, _ range: CFRange) -> [Int] {
+        var starts: [Int] = []
+        string.enumerateSubstrings(in: NSRange(location: range.location, length: range.length),
+                                   options: [.byWords, .substringNotRequired]) { _, word, _, _ in starts.append(word.location) }
+        return starts
+    }
+
+    /// The last place before `end` where `range` of `string` can be broken into lines.
+    private static func lineBreak(before end: Int, in string: NSString, _ range: CFRange) -> Int? {
+        guard let tokenizer = CFStringTokenizerCreate(nil, string, range, kCFStringTokenizerUnitLineBreak, nil) else { return nil }
+        var last: Int?
+        while CFStringTokenizerAdvanceToNextToken(tokenizer) != [] {
+            let start = CFStringTokenizerGetCurrentTokenRange(tokenizer).location
+            if start >= end { break }
+            last = start
+        }
+        return last
+    }
+
+    /// The lines, with a word from the first line of a paragraph of two moved to the second one when that had only one
+    /// word, as the text system of the Mac does. It does so for a word of up to ten characters, if the first line stays
+    /// long enough.
+    private func withoutLoneWords(_ lines: [(CTLine, CGFloat)], width: Double) -> [(CTLine, CGFloat)] {
+        guard lines.count > 1 else { return lines }
+        let string = source.string as NSString
+        func endsParagraph(_ range: CFRange) -> Bool {
+            let end = range.location + range.length
+            return end >= string.length || (range.length > 0 && CharacterSet.newlines.contains(UnicodeScalar(string.character(at: end - 1)) ?? " "))
+        }
+        var lines = lines
+        var first = 0
+        while first < lines.count {
+            var last = first
+            while last < lines.count - 1, !endsParagraph(CTLineGetStringRange(lines[last].0)) { last += 1 }
+            defer { first = last + 1 }
+            guard last == first + 1 else { continue }
+            let (top, bottom) = (CTLineGetStringRange(lines[first].0), CTLineGetStringRange(lines[last].0))
+            let whole = CFRange(location: top.location, length: top.length + bottom.length)
+            let endsInBreak = CharacterSet.newlines.contains(UnicodeScalar(string.character(at: whole.location + whole.length - 1)) ?? " ")
+            guard bottom.length - (endsInBreak ? 1 : 0) <= 10,
+                  Self.words(in: string, bottom) == [bottom.location],
+                  let new = Self.lineBreak(before: bottom.location, in: string, whole),
+                  new > top.location else { continue }
+            func made(_ start: Int, _ end: Int) -> (line: CTLine, whole: Double, visible: Double) {
+                let line = CTTypesetterCreateLine(CTFramesetterGetTypesetter(setter), CFRange(location: start, length: end - start))
+                let length = CTLineGetTypographicBounds(line, nil, nil, nil)
+                return (line, length, length - CTLineGetTrailingWhitespaceWidth(line))
+            }
+            let end = whole.location + whole.length
+            let (upper, lower) = (made(top.location, new), made(new, end))
+            let word = CTLineGetTypographicBounds(lines[last].0, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(lines[last].0)
+            guard lower.visible <= width, upper.whole >= 0.6 * lower.visible, upper.whole >= word else { continue }
+            func start(_ length: Double) -> CGFloat {
+                switch text.alignment { case .leading: 0; case .center: (width - length) / 2; case .trailing: width - length }
+            }
+            lines[first] = (upper.line, start(upper.visible))
+            lines[last] = (lower.line, start(lower.visible))
+        }
+        return lines
+    }
+
+    /// The lines of the text broken at `width`, with the last one kept under the line limit, and in the height of the
+    /// text when it has one, truncated when more follow. There is always one.
+    func lines(width: Double, limit: Int? = nil) -> Lines {
+        var lines = broken(width: width)
+        guard !lines.isEmpty else { return lines }
+        var kept = max(1, min(lines.count, text.lineLimit ?? lines.count, limit ?? lines.count))
+        if let height = text.maxHeight { kept = max(1, min(kept, Self.count(of: lines, in: height))) }
+        guard kept < lines.count || (text.lineLimit == 1 && naturalWidth > width + 1) else { return lines }
+        lines.removeLast(lines.count - kept)
+        let (line, isCut) = truncated(from: lines[kept - 1].start, width: width)
+        let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
+        lines[kept - 1].line = line
+        lines[kept - 1].isTruncated = true
+        // After it there is only what its letters take.
+        if kept > 1 || text.lineLimit != 1 { lines[kept - 1].bottom -= metrics(in: CFRange(location: lines[kept - 1].start, length: 1)).room }
+        if isCut {
+            (lines[kept - 1].cut, lines[kept - 1].origin.x) = (width, 0)
+            return lines
+        }
+        lines[kept - 1].origin.x = switch text.alignment {
+        case .leading: 0
+        case .center: (width - lineWidth) / 2
+        case .trailing: width - lineWidth
+        }
+        return lines
+    }
+
+    /// How many of `lines` a height holds.
+    static func count(of lines: Lines, in height: Double) -> Int {
+        lines.firstIndex { $0.bottom > height + 0.01 } ?? lines.count
+    }
+
     /// The metrics of the line with those characters: the tallest of its fonts.
-    private func metrics(in range: CFRange) -> RenderLineMetrics {
+    func metrics(in range: CFRange) -> RenderLineMetrics {
+        guard !images.isEmpty else { return lettersMetrics(in: range) }
+        // An image taller than the letters makes room for itself.
+        var all = lettersMetrics(in: range)
+        for (location, image) in images where location >= range.location && location < range.location + range.length {
+            all = all.union(RenderLineMetrics(ascent: image.size.height - image.drop, descent: image.drop, spacing: max(0, text.lineSpacing)))
+        }
+        return all
+    }
+
+    private func lettersMetrics(in range: CFRange) -> RenderLineMetrics {
         guard !partMetrics.isEmpty else { return metrics }
         let line = range.location..<range.location + range.length
         var covered = 0
@@ -311,97 +536,279 @@ struct RenderTextLayout {
         return covered < line.count ? found.union(metrics) : found
     }
 
-    /// How far below its top the first and the last baselines of the text are, broken at `width`.
-    func baselines(width: Double?) -> (first: Double, last: Double) {
-        let lines = lines(width: width.map { max(1, $0) } ?? Double(CGFloat.greatestFiniteMagnitude / 4))
-        guard let first = lines.first, let last = lines.last else { return (metrics.ascent, metrics.ascent) }
-        return (first.origin.y, last.origin.y)
-    }
-
-    /// The rest of the text from `location`, on one line ending with an ellipsis where it passes `width`.
-    private func truncated(from location: Int, width: Double) -> CTLine {
-        let string = text.string as NSString
-        let rest = string.substring(from: string.length > location ? location : string.length)
-            .replacingOccurrences(of: "\n", with: " ")
-        let line = CTLineCreateWithAttributedString(NSAttributedString(string: rest, attributes: attributes))
-        let token = CTLineCreateWithAttributedString(NSAttributedString(string: "\u{2026}", attributes: attributes))
+    /// The rest of the text from `location`, on one line ending with an ellipsis where it passes `width`, or where the
+    /// line ends with more of them after it.
+    private func truncated(from location: Int, width: Double) -> (line: CTLine, isCut: Bool) {
+        let start = min(max(0, location), source.length)
+        let rest = NSMutableAttributedString(attributedString: source.attributedSubstring(
+            from: NSRange(location: start, length: source.length - start)))
+        var attributes = rest.length > 0 ? rest.attributes(at: 0, effectiveRange: nil)
+            : source.length > 0 ? source.attributes(at: 0, effectiveRange: nil) : [:]
+        attributes[NSAttributedString.Key(kCTRunDelegateAttributeName as String)] = nil
+        let ellipsis = NSAttributedString(string: "\u{2026}", attributes: attributes)
+        let lineBreak = (rest.string as NSString).range(of: "\n")
+        if lineBreak.location != NSNotFound {
+            if text.truncation == .tail {
+                rest.deleteCharacters(in: NSRange(location: lineBreak.location, length: rest.length - lineBreak.location))
+                // An empty last line is not missed.
+                if start + lineBreak.location + 1 < source.length { rest.append(ellipsis) }
+            } else {
+                rest.mutableString.replaceOccurrences(of: "\n", with: " ", range: NSRange(location: 0, length: rest.length))
+            }
+        }
+        let line = CTLineCreateWithAttributedString(rest)
         let type: CTLineTruncationType = switch text.truncation {
         case .head: .start
         case .middle: .middle
         case .tail: .end
         }
-        return CTLineCreateTruncatedLine(line, width, type, token) ?? line
+        guard let short = CTLineCreateTruncatedLine(line, width, type, CTLineCreateWithAttributedString(ellipsis)) else {
+            return (line, true)
+        }
+        return (short, false)
     }
 
-    /// The size of the text broken at `width`, or on one line when `width` is nil.
-    func size(width: Double?) -> CGSize {
+    /// The size of the text broken at `width`, or on one line when `width` is nil, and how far below its top its first
+    /// and last baselines are.
+    fileprivate func measure(width: Double?, limit: Int? = nil) -> RenderTextMeasures.Measure {
         let breakWidth = width.map { max(1, $0) } ?? Double(CGFloat.greatestFiniteMagnitude / 4)
-        let lines = lines(width: breakWidth)
-        guard let last = lines.last else { return CGSize(width: 0, height: metrics.ascent + metrics.descent) }
+        let lines = lines(width: breakWidth, limit: limit)
+        guard let first = lines.first, let last = lines.last else {
+            // A text of nothing is as tall whatever its font.
+            return .init(size: CGSize(width: 0, height: 14), baselines: (11, 11), widest: 0, bottoms: [])
+        }
         // Spaces at the end count, as a caret placed after them shows.
         let widest = lines.map { CTLineGetTypographicBounds($0.line, nil, nil, nil) }.max() ?? 0
-        let height = last.origin.y + metrics(in: CTLineGetStringRange(last.line)).descent
-        return CGSize(width: ceil(min(widest, width ?? widest)), height: ceil(height))
+        return .init(size: CGSize(width: min(widest, width ?? widest), height: last.bottom),
+                     baselines: (first.origin.y, last.origin.y), widest: widest,
+                     bottoms: lines.count > 1 ? lines.map(\.bottom) : [])
     }
 
     /// Draws `lines`, those of this text, with their underline and strikethrough, in a context whose origin is the
-    /// top-left corner of the text and whose y axis goes up.
-    func draw(_ lines: Lines, in context: CGContext, color: CGColor) {
-        for (line, origin) in lines {
-            let thickness = max(1, font.underlineThickness)
-            // The parts of this line that have a decoration of their own, from where to where along it.
-            let lineRange = CTLineGetStringRange(line)
-            let parts = decorations.compactMap { decoration -> (RenderTextRun, CGColor, CGFloat, CGFloat)? in
-                let start = max(decoration.run.location, lineRange.location)
-                let end = min(decoration.run.location + decoration.run.length, lineRange.location + lineRange.length)
-                guard end > start else { return nil }
-                let from = CTLineGetOffsetForStringIndex(line, start, nil)
-                let to = CTLineGetOffsetForStringIndex(line, end, nil)
-                return (decoration.run, decoration.color ?? color, origin.x + from, to - from)
-            }
+    /// top-left corner of the text and whose y axis goes up. The letters of a gradient let `paint` through.
+    func draw(_ lines: Lines, in context: CGContext, color: CGColor, paint: (RenderPaint, CGContext) -> Void) {
+        if let cut = lines.last?.cut {
+            var whole = lines
+            whole[whole.count - 1].cut = nil
+            context.saveGState()
+            defer { context.restoreGState() }
+            context.clip(to: CGRect(x: 0, y: -1_000_000, width: cut, height: 2_000_000))
+            return draw(whole, in: context, color: color, paint: paint)
+        }
+        for shown in lines {
+            let (line, origin) = (shown.line, shown.origin)
             var ascent: CGFloat = 0
             var descent: CGFloat = 0
-            _ = CTLineGetTypographicBounds(line, &ascent, &descent, nil)
-            for (run, _, x, width) in parts {
-                guard let background = run.background else { continue }
+            let parts = decorated(shown, color)
+            if parts.contains(where: { $0.run.background != nil }) { _ = CTLineGetTypographicBounds(line, &ascent, &descent, nil) }
+            for part in parts {
+                guard let background = part.run.background else { continue }
                 context.setFillColor(background.cgColor)
-                context.fill(CGRect(x: x, y: -origin.y - descent, width: width, height: ascent + descent))
+                context.fill(CGRect(x: part.x, y: -origin.y - descent, width: part.width, height: ascent + descent))
             }
-            context.textPosition = CGPoint(x: origin.x, y: -origin.y)
-            CTLineDraw(line, context)
-            for (location, image) in images
-            where location >= lineRange.location && location < lineRange.location + lineRange.length {
-                let x = origin.x + CTLineGetOffsetForStringIndex(line, location, nil)
-                let place = CGRect(x: x, y: -origin.y - image.drop, width: image.size.width, height: image.size.height)
-                NSGraphicsContext.saveGraphicsState()
-                NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: false)
-                image.image.draw(in: place, from: .zero, operation: .sourceOver, fraction: image.opacity)
-                NSGraphicsContext.restoreGraphicsState()
-            }
-            for (run, partColor, x, width) in parts {
-                if run.isUnderlined == true {
-                    stroke(run.underlineStyle, partColor, CGRect(
-                        x: x, y: -origin.y + font.underlinePosition - thickness / 2, width: width, height: thickness), in: context)
-                }
-                if run.isStrikethrough == true {
-                    stroke(run.strikethroughStyle, partColor, CGRect(
-                        x: x, y: -origin.y + font.xHeight / 2 - thickness / 2, width: width, height: thickness), in: context)
+            if gradients.isEmpty {
+                context.textPosition = CGPoint(x: origin.x, y: -origin.y)
+                CTLineDraw(line, context)
+            } else {
+                // The letters of a gradient come later, but not a line of another color under them.
+                for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+                    let look = Look(run)
+                    if look.gradient < 0 {
+                        draw(run, of: shown, look, look.color ?? color, in: context)
+                    } else if let color = look.underlineColor {
+                        underline(run, of: shown, color, in: context)
+                    }
                 }
             }
-            guard text.isUnderlined || text.isStrikethrough else { continue }
-            let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(line)
-            if text.isUnderlined {
-                let y = -origin.y + font.underlinePosition - thickness / 2
-                stroke(text.underlineStyle, color, CGRect(x: origin.x, y: y, width: lineWidth, height: thickness), in: context)
-            }
-            if text.isStrikethrough {
-                let y = -origin.y + font.xHeight / 2 - thickness / 2
-                stroke(text.strikethroughStyle, color, CGRect(x: origin.x, y: y, width: lineWidth, height: thickness), in: context)
-            }
+            drawExtras(of: shown, parts, gradient: -1, color: color, in: context)
+        }
+        for index in gradients.indices { draw(lines, gradient: index, in: context, paint: paint) }
+    }
+
+    /// A part of a line that has a decoration of its own, from where to where along it.
+    private typealias DecoratedPart = (run: RenderTextRun, color: CGColor, gradient: Int, x: CGFloat, width: CGFloat)
+
+    private func decorated(_ shown: Line, _ color: CGColor) -> [DecoratedPart] {
+        guard !decorations.isEmpty else { return [] }
+        // A truncated line has its characters counted from its start.
+        let lineRange = CTLineGetStringRange(shown.line), shift = shown.start - lineRange.location
+        return decorations.compactMap { decoration in
+            let start = max(decoration.run.location, shown.start)
+            let end = min(decoration.run.location + decoration.run.length, shown.start + lineRange.length)
+            guard end > start else { return nil }
+            let from = CTLineGetOffsetForStringIndex(shown.line, start - shift, nil)
+            let to = CTLineGetOffsetForStringIndex(shown.line, end - shift, nil)
+            return (decoration.run, decoration.color ?? color, gradient(at: start), shown.origin.x + from, to - from)
         }
     }
 
-    /// Draws the line that fills `rect`, under or through a text of `color`.
+    /// Which gradient the letter at `location` has; -1 is none.
+    private func gradient(at location: Int) -> Int {
+        guard !gradients.isEmpty, location < source.length else { return -1 }
+        return source.attribute(Self.gradientKey, at: location, effectiveRange: nil) as? Int ?? -1
+    }
+
+    /// Draws the images of a line and the lines through its letters: those colored by `gradient`, -1 for the ones that
+    /// none colors.
+    private func drawExtras(of shown: Line, _ parts: [DecoratedPart], gradient: Int, color: CGColor, in context: CGContext) {
+        let (line, origin) = (shown.line, shown.origin)
+        if !images.isEmpty {
+            let lineRange = CTLineGetStringRange(line), shift = shown.start - lineRange.location
+            for (location, image) in images
+            where location >= shown.start && location < shown.start + lineRange.length && self.gradient(at: location) == gradient {
+                image.draw(x: origin.x + CTLineGetOffsetForStringIndex(line, location - shift, nil), baseline: -origin.y, in: context)
+            }
+        }
+        /// A line of a color of its own is not colored by the gradient.
+        func isDrawn(_ style: RenderText.LineStyle?, _ own: Int) -> Bool { (style?.color == nil ? own : -1) == gradient }
+        for part in parts where part.run.isStrikethrough == true && isDrawn(part.run.strikethroughStyle, part.gradient) {
+            strike(part.run.strikethroughStyle, gradient < 0 ? part.color : color, font: font(at: part.run.location), x: part.x,
+                   width: part.width, baseline: -origin.y, in: context)
+        }
+        guard text.isStrikethrough, isDrawn(text.strikethroughStyle, text.gradient == nil || gradients.isEmpty ? -1 : 0) else { return }
+        let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(line)
+        strike(text.strikethroughStyle, color, font: font, x: origin.x, width: lineWidth, baseline: -origin.y, in: context)
+    }
+
+    func font(at location: Int) -> NSFont {
+        guard location < source.length else { return font }
+        return source.attribute(NSAttributedString.Key(kCTFontAttributeName as String), at: location, effectiveRange: nil) as? NSFont ?? font
+    }
+
+    /// Where the letters or the images of `run` paint, in whole points and one more around them.
+    private func painted(_ run: CTRun, of shown: Line, in context: CGContext) -> CGRect {
+        let origin = CGPoint(x: shown.origin.x, y: -shown.origin.y)
+        let range = CTRunGetStringRange(run), start = range.location + shown.start - CTLineGetStringRange(shown.line).location
+        var ink = CGRect.null
+        for (location, image) in images where location >= start && location < start + range.length {
+            var place = CGPoint.zero
+            CTRunGetPositions(run, CFRange(location: 0, length: 1), &place)
+            ink = ink.union(image.painted(x: origin.x + place.x, baseline: origin.y))
+        }
+        if ink.isNull {
+            context.textPosition = .zero
+            ink = CTRunGetImageBounds(run, context, CFRange(location: 0, length: 0)).offsetBy(dx: origin.x, dy: origin.y)
+        }
+        guard !ink.isEmpty, !ink.isInfinite else { return .null }
+        return ink.integral.insetBy(dx: -1, dy: -1)
+    }
+
+    /// What the attributes of a run say of how to draw it.
+    private struct Look {
+        let gradient: Int
+        let color: CGColor?
+        let isUnderlined: Bool
+        let underlineColor: CGColor?
+
+        init(_ run: CTRun) {
+            let attributes = CTRunGetAttributes(run) as NSDictionary
+            gradient = attributes[RenderTextLayout.gradientKey] as? Int ?? -1
+            isUnderlined = (attributes[kCTUnderlineStyleAttributeName as String] as? Int32 ?? 0) != 0
+            func color(_ key: CFString) -> CGColor? {
+                let color = attributes[key as String] as CFTypeRef?
+                return color.flatMap { CFGetTypeID($0) == CGColor.typeID ? unsafeDowncast($0, to: CGColor.self) : nil }
+            }
+            self.color = color(kCTForegroundColorAttributeName)
+            underlineColor = color(kCTUnderlineColorAttributeName)
+        }
+    }
+
+    /// Draws a run by itself with the line under it.
+    private func draw(_ run: CTRun, of shown: Line, _ look: Look, _ color: CGColor, in context: CGContext) {
+        context.setFillColor(color)
+        context.textPosition = CGPoint(x: shown.origin.x, y: -shown.origin.y)
+        CTRunDraw(run, context, CFRange(location: 0, length: 0))
+        if look.isUnderlined { underline(run, of: shown, look.underlineColor ?? color, in: context) }
+    }
+
+    /// Draws the line under a run, which only comes with its whole line: the letters are drawn without color.
+    private func underline(_ run: CTRun, of shown: Line, _ color: CGColor, in context: CGContext) {
+        var place = CGPoint.zero
+        CTRunGetPositions(run, CFRange(location: 0, length: 1), &place)
+        let width = CTRunGetTypographicBounds(run, CFRange(location: 0, length: 0), nil, nil, nil)
+        let (from, to) = wholePixels(shown.origin.x + place.x, width)
+        context.saveGState()
+        context.clip(to: CGRect(x: from, y: -shown.origin.y - 1000, width: to - from, height: 1000))
+        context.setFillColor(CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0))
+        context.setStrokeColor(color)
+        context.textPosition = CGPoint(x: shown.origin.x, y: -shown.origin.y)
+        CTLineDraw(shown.line, context)
+        context.restoreGState()
+    }
+
+    /// The whole pixels something `width` wide from `x` touches.
+    private func wholePixels(_ x: Double, _ width: Double) -> (from: Double, to: Double) {
+        let scale = text.displayScale
+        return ((x * scale + 1e-6).rounded(.down) / scale, ((x + width) * scale - 1e-6).rounded(.up) / scale)
+    }
+
+    /// Draws the letters that the gradient at `index` colors, all those of the text under the same one.
+    private func draw(_ lines: Lines, gradient index: Int, in context: CGContext, paint: (RenderPaint, CGContext) -> Void) {
+        let black = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
+        var found: [(line: Int, run: CTRun, look: Look)] = []
+        var bounds = CGRect.null
+        for (number, shown) in lines.enumerated() {
+            for run in CTLineGetGlyphRuns(shown.line) as! [CTRun] {
+                let look = Look(run)
+                guard look.gradient == index else { continue }
+                found.append((number, run, look))
+                bounds = bounds.union(painted(run, of: shown, in: context))
+                guard look.isUnderlined || isStruck(at: CTRunGetStringRange(run).location) else { continue }
+                // The lines of the letters are as long as these.
+                var place = CGPoint.zero
+                CTRunGetPositions(run, CFRange(location: 0, length: 1), &place)
+                let width = CTRunGetTypographicBounds(run, CFRange(location: 0, length: 0), nil, nil, nil)
+                let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String] as? NSFont ?? font
+                let height = look.isUnderlined ? font.underlineThickness - font.underlinePosition : 0
+                bounds = bounds.union(CGRect(x: shown.origin.x + place.x, y: -shown.origin.y - height, width: width, height: height).integral)
+            }
+        }
+        guard !found.isEmpty, bounds.width > 0, bounds.height > 0 else { return }
+        let covered = gradients[index].bounds ?? RenderRect(x: bounds.minX, y: -bounds.maxY, width: bounds.width, height: bounds.height)
+        context.saveGState()
+        defer { context.restoreGState() }
+        // Letters go a little out of the room they take.
+        context.clip(to: bounds.insetBy(dx: -bounds.height - 8, dy: -bounds.height - 8))
+        context.beginTransparencyLayer(auxiliaryInfo: nil)
+        for (number, run, look) in found {
+            context.setFillColor(black)
+            context.textPosition = CGPoint(x: lines[number].origin.x, y: -lines[number].origin.y)
+            CTRunDraw(run, context, CFRange(location: 0, length: 0))
+            if look.isUnderlined, look.underlineColor == nil { underline(run, of: lines[number], black, in: context) }
+        }
+        for shown in lines { drawExtras(of: shown, decorated(shown, black), gradient: index, color: black, in: context) }
+        context.setBlendMode(.sourceIn)
+        context.scaleBy(x: 1, y: -1)
+        paint(gradients[index].paint(in: covered), context)
+        context.endTransparencyLayer()
+    }
+
+    /// Whether a line of its color goes through the letter at `location`.
+    private func isStruck(at location: Int) -> Bool {
+        let part = decorations.last { NSLocationInRange(location, NSRange(location: $0.run.location, length: $0.run.length)) }?.run
+        guard let part, let isStruck = part.isStrikethrough else { return text.isStrikethrough && text.strikethroughStyle?.color == nil }
+        return isStruck && part.strikethroughStyle?.color == nil
+    }
+
+    /// Draws the line through letters that stand on `baseline`, on whole pixels.
+    func strike(_ style: RenderText.LineStyle?, _ color: CGColor, font: NSFont, x: Double, width: Double, baseline: Double, in context: CGContext) {
+        let matrix = context.ctm, scale = max(hypot(matrix.a, matrix.b), 0.01)
+        let thickness = Double(font.underlineThickness), top = Double(font.xHeight) / 2 + thickness / 2
+        // The y axis goes up here.
+        let upper = (top * scale).rounded(.up) / scale, height = (thickness * scale).rounded(.up) / scale
+        let (from, to) = wholePixels(x, width)
+        stroke(style, color, CGRect(x: from, y: baseline + upper - height, width: to - from, height: height), in: context)
+    }
+
+    /// Where the line under letters that stand on `baseline` is, on whole pixels.
+    func underlineStrip(x: Double, width: Double, baseline: Double, in context: CGContext) -> CGRect {
+        let matrix = context.ctm, scale = max(hypot(matrix.a, matrix.b), 0.01)
+        let thickness = Double(font.underlineThickness), top = -Double(font.underlinePosition) - thickness / 2
+        let upper = (top * scale).rounded(.down) / scale, height = (thickness * scale).rounded(.up) / scale
+        return CGRect(x: x, y: baseline - upper - height, width: width, height: height)
+    }
+
+    /// Draws the line that fills `rect`, through a text of `color`.
     private func stroke(_ style: RenderText.LineStyle?, _ color: CGColor, _ rect: CGRect, in context: CGContext) {
         context.setFillColor(style?.color?.cgColor ?? color)
         let unit = rect.height
@@ -433,6 +840,14 @@ struct RenderLineMetrics: Equatable {
     var descent: Double
     /// From a baseline to the next one.
     var pitch: Double
+    /// How much of the descent is more than what the letters take.
+    var room = 0.0
+
+    init(ascent: Double, descent: Double, spacing: Double) {
+        self.ascent = ascent
+        self.descent = descent
+        pitch = ascent + descent + spacing
+    }
 
     init(_ text: RenderText, font: NSFont, offset: Double = 0) {
         let up = font.ascender, down = -font.descender
@@ -443,23 +858,16 @@ struct RenderLineMetrics: Equatable {
         if isSystem, let style = text.style, Self.set(style)?.size == text.fontSize {
             // A text style has a space between its lines, unless the text sets a larger one.
             var leading = Self.leading(of: text, font: font)
-            let isSerif = text.design == .serif
-            var isOwn = true
             if text.lineSpacing > leading {
                 leading = text.lineSpacing
-                isOwn = text.lineSpacing <= 0
             } else if text.lineSpacing < 0 {
                 leading = max(0, leading + text.lineSpacing)
-                isOwn = leading > 0
             }
             pitch = up + down + leading
-            let isTaller = switch style {
-            case .largeTitle: true
-            case .title2: !isSerif
-            case .title, .callout, .subheadline: isSerif
-            default: false
-            }
-            if isOwn, isTaller { descent += 1 }
+            // Its last line has room for all of its letters, and for no more when they are large.
+            if text.design == .serif { descent = (down - 0.2).rounded(.up) }
+            descent = text.fontSize > 21 ? up + down - ascent : max(descent, up + down - ascent)
+            room = descent - (up + down - ascent)
         }
         if offset > 0 { ascent += offset; pitch += offset } else { descent -= offset; pitch -= offset }
     }
@@ -507,95 +915,201 @@ public struct RenderTextFit: Equatable, Sendable {
 }
 
 extension RenderTextLayout {
-    /// Whether the text broken at `width` passes it: more lines than its limit, or a line wider than the width.
-    func overflows(width: Double) -> Bool {
-        let path = CGPath(rect: CGRect(x: 0, y: 0, width: width, height: 1_000_000), transform: nil)
-        let frame = CTFramesetterCreateFrame(setter, CFRange(location: 0, length: 0), path, nil)
-        let all = CTFrameGetLines(frame) as! [CTLine]
+    /// Whether the text broken at `width` takes more lines than its limit or more height than there is.
+    func overflows(width: Double, height: Double?) -> Bool {
+        let all = broken(width: width)
         if let limit = text.lineLimit, all.count > max(1, limit) { return true }
-        return all.contains { CTLineGetTypographicBounds($0, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth($0) > width + 0.5 }
+        guard let height, let last = all.last else { return false }
+        return last.bottom > height + 0.01
     }
 
-    /// The layout of `text` set to fit `width`: closer characters first, when tightening is allowed, then smaller ones,
-    /// down to the minimum scale factor. With no width the text is set as it is.
-    static func fitted(_ text: RenderText, width: Double?, color: CGColor? = nil) -> (RenderTextLayout, RenderTextFit) {
+    /// The layout of `text` set to fit `width` and `height`: closer characters first, when tightening is allowed, then
+    /// smaller ones, down to the minimum scale factor. With nothing to fit in the text is set as it is.
+    static func fitted(_ text: RenderText, width: Double?, height: Double? = nil,
+                       color: CGColor? = nil) -> (RenderTextLayout, RenderTextFit) {
         let plain = RenderTextLayout(text, color: color)
-        guard let width, text.minimumScaleFactor < 1 || text.allowsTightening, plain.overflows(width: width) else {
-            let truncated = width.map { plain.overflows(width: $0) } ?? false
-            return (plain, RenderTextFit(fontSize: text.fontSize, kerning: text.kerning, isTruncated: truncated))
+        let canTighten = text.allowsTightening && width != nil
+        let width = width.map { max(1, $0) } ?? Double(CGFloat.greatestFiniteMagnitude / 4)
+        let height = height ?? text.maxHeight
+        let isTooLong = plain.overflows(width: width, height: height)
+        guard isTooLong, text.minimumScaleFactor < 1 || canTighten else {
+            return (plain, RenderTextFit(fontSize: text.fontSize, kerning: text.kerning, isTruncated: isTooLong))
+        }
+        func fit(_ trial: RenderText) -> RenderTextLayout? {
+            let layout = RenderTextLayout(trial, color: color)
+            return layout.overflows(width: width, height: height) ? nil : layout
         }
         var trial = text
-        if text.allowsTightening {
+        if canTighten {
             // Up to about a twentieth of the letter size, in small steps.
             let most = text.fontSize * 0.05
             var taken = 0.0
             while taken < most {
                 taken = min(most, taken + text.fontSize * 0.005)
                 trial.kerning = text.kerning - taken
-                let layout = RenderTextLayout(trial, color: color)
-                if !layout.overflows(width: width) {
+                if let layout = fit(trial) {
                     return (layout, RenderTextFit(fontSize: trial.fontSize, kerning: trial.kerning, isTruncated: false))
                 }
             }
         }
-        let smallest = text.fontSize * max(0.01, min(1, text.minimumScaleFactor))
-        var size = text.fontSize
-        var layout = RenderTextLayout(trial, color: color)
-        while size > smallest {
-            size = max(smallest, size - 0.5)
-            trial.fontSize = size
-            trial.style = nil
-            layout = RenderTextLayout(trial, color: color)
-            if !layout.overflows(width: width) {
-                return (layout, RenderTextFit(fontSize: size, kerning: trial.kerning, isTruncated: false))
+        /// The text with its letters, and those of its parts, `scale` times as large.
+        func scaled(_ scale: Double) -> RenderText {
+            var result = trial
+            result.fontSize = text.fontSize * scale
+            result.lineFontSize = text.lineFontSize.map { $0 * scale }
+            result.style = nil
+            for index in result.runs.indices {
+                result.runs[index].fontSize = result.runs[index].fontSize.map { $0 * scale }
+                result.runs[index].style = nil
+                if case let .systemSymbol(name, pointSize, tint, mode)? = result.runs[index].image?.source {
+                    result.runs[index].image?.source = .systemSymbol(name, pointSize: pointSize * scale, tint: tint, mode: mode)
+                }
             }
+            return result
         }
-        return (layout, RenderTextFit(fontSize: trial.fontSize, kerning: trial.kerning, isTruncated: true))
+        let least = max(0.01, min(1, text.minimumScaleFactor))
+        let smallest = scaled(least)
+        guard least < 1, var best = fit(smallest) else {
+            let last = least < 1 ? smallest : trial
+            return (RenderTextLayout(last, color: color),
+                    RenderTextFit(fontSize: last.fontSize, kerning: last.kerning, isTruncated: true))
+        }
+        // The largest letters that fit, to a hundredth of their size.
+        var (fits, passes) = (least, 1.0)
+        while passes - fits > 0.01 {
+            let middle = (fits + passes) / 2
+            if let layout = fit(scaled(middle)) { (fits, best) = (middle, layout) } else { passes = middle }
+        }
+        return (best, RenderTextFit(fontSize: best.text.fontSize, kerning: best.text.kerning, isTruncated: false))
     }
 }
 
-private struct TextSizeKey: Hashable {
-    let text: RenderText
-    let widthBits: UInt64?
-}
+/// What a text measures, kept while it is on screen: views are measured again with each change of what is around them.
+public final class RenderTextMeasures: @unchecked Sendable {
+    private let text: RenderText
+    /// The text as it is set when it is not fitted to a width.
+    private let layout: RenderTextLayout
+    /// The size and the baselines of the text with nothing to break its lines but what it says.
+    private let natural: Measure
+    /// Whether all its lines are shown when they have room.
+    private let isWhole: Bool
+    private var broken: [UInt64: Measure] = [:]
+    private var limited: [Limit: Measure] = [:]
 
-private final class TextSizeCache: @unchecked Sendable {
-    static let shared = TextSizeCache()
+    /// What cuts a text: a width, and a number of lines or, for a text that shrinks, a height.
+    private struct Limit: Hashable {
+        var width: UInt64?
+        var lines: Int?
+        var height: UInt64?
+    }
+    private var space: (above: Double, below: Double, leading: Double)?
+    // Core Text lays out in one thread at a time.
     private let lock = NSLock()
-    private var storage: [TextSizeKey: CGSize] = [:]
 
-    func size(for key: TextSizeKey, compute: () -> CGSize) -> CGSize {
-        lock.lock()
-        if let cached = storage[key] {
-            lock.unlock()
-            return cached
+    public struct Measure {
+        /// The size of the text; its width is not rounded.
+        public var size: CGSize
+        /// How far below the top of the text its first and last baselines are.
+        public var baselines: (first: Double, last: Double)
+        /// The width of the longest line, before it is rounded.
+        var widest: Double
+        /// How tall the text is up to each of its lines, when there are several.
+        var bottoms: [Double]
+    }
+
+    private init(_ text: RenderText) {
+        self.text = text
+        layout = RenderTextLayout(text)
+        natural = layout.measure(width: nil)
+        isWhole = text.lineLimit == nil || text.string.rangeOfCharacter(from: .newlines) == nil
+    }
+
+    private var isFitted: Bool { text.minimumScaleFactor < 1 || text.allowsTightening }
+
+    /// The text broken at `width`, or on one line when `width` is nil, with the lines that `height` has room for: at
+    /// least one.
+    public func measure(width: Double?, height: Double? = nil) -> Measure {
+        let whole = measure(width: width)
+        guard let height, height < whole.size.height - 0.01 else { return whole }
+        var limit = Limit(width: width?.bitPattern)
+        if isFitted {
+            limit.height = height.bitPattern
+        } else {
+            guard !whole.bottoms.isEmpty else { return whole }
+            limit.lines = max(1, whole.bottoms.firstIndex { $0 > height + 0.01 } ?? whole.bottoms.count)
         }
-        lock.unlock()
-        let measured = compute()
         lock.lock()
-        if storage.count >= 2048 { storage.removeAll(keepingCapacity: true) }
-        storage[key] = measured
-        lock.unlock()
-        return measured
+        defer { lock.unlock() }
+        if let known = limited[limit] { return known }
+        let result: Measure
+        if isFitted {
+            let layout = RenderTextLayout.fitted(text, width: width, height: height).0
+            let lines = layout.measure(width: width).bottoms
+            result = layout.measure(width: width, limit: max(1, lines.firstIndex { $0 > height + 0.01 } ?? max(1, lines.count)))
+        } else {
+            result = layout.measure(width: width, limit: limit.lines)
+        }
+        if limited.count >= 16 { limited.removeAll(keepingCapacity: true) }
+        limited[limit] = result
+        return result
+    }
+
+    private func measure(width: Double?) -> Measure {
+        // With room for its longest line, a text is as it is with no width.
+        guard let width, !isWhole || natural.widest > width else { return natural }
+        lock.lock()
+        defer { lock.unlock() }
+        if let known = broken[width.bitPattern] { return known }
+        let result = (isFitted ? RenderTextLayout.fitted(text, width: width).0 : layout).measure(width: width)
+        if broken.count >= 16 { broken.removeAll(keepingCapacity: true) }
+        broken[width.bitPattern] = result
+        return result
+    }
+
+    /// The space the text wants to what is above and below it (see `NativeMacRenderer.spacing(of:)`).
+    public var spacing: (above: Double, below: Double, leading: Double) {
+        lock.lock()
+        defer { lock.unlock() }
+        if let space { return space }
+        let font = layout.font
+        let above = -font.descender + (text.fontSize / 8).rounded(.up)
+        let result = (above, above + Double(font.ascender - font.capHeight),
+                      RenderLineMetrics.leading(of: text, font: font).rounded(.up))
+        space = result
+        return result
+    }
+
+    private static let cacheLock = NSLock()
+    nonisolated(unsafe) private static var cache: [RenderText: RenderTextMeasures] = [:]
+
+    public static func of(_ text: RenderText) -> RenderTextMeasures {
+        cacheLock.lock()
+        if let known = cache[text] {
+            cacheLock.unlock()
+            return known
+        }
+        cacheLock.unlock()
+        let made = RenderTextMeasures(text)
+        cacheLock.lock()
+        if cache.count >= 1024 { cache.removeAll(keepingCapacity: true) }
+        cache[text] = made
+        cacheLock.unlock()
+        return made
     }
 }
 
 extension NativeMacRenderer {
-    /// The size `text` takes when broken at `width`, or on one line when `width` is nil, as it is drawn.
-    nonisolated public static func size(of text: RenderText, width: Double?) -> CGSize {
-        let key = TextSizeKey(text: text, widthBits: width?.bitPattern)
-        return TextSizeCache.shared.size(for: key) {
-            RenderTextLayout.fitted(text, width: width).0.size(width: width)
-        }
+    /// The size `text` takes when broken at `width`, or on one line when `width` is nil, with the lines `height` has
+    /// room for, as it is drawn.
+    nonisolated public static func size(of text: RenderText, width: Double?, height: Double? = nil) -> CGSize {
+        let size = RenderTextMeasures.of(text).measure(width: width, height: height).size
+        return CGSize(width: ceil(size.width), height: size.height)
     }
 
     /// The space `text` wants to what is above and below it, by the metrics of its font: to other views, and to a
     /// text above it.
     nonisolated public static func spacing(of text: RenderText) -> (above: Double, below: Double, leading: Double) {
-        let font = RenderTextLayout.font(for: text)
-        let above = -font.descender + (text.fontSize / 8).rounded(.up)
-        return (above, above + font.ascender - font.capHeight,
-                RenderLineMetrics.leading(of: text, font: font).rounded(.up))
+        RenderTextMeasures.of(text).spacing
     }
 
     /// The height of the capital letters of the font of `text`.
@@ -603,14 +1117,32 @@ extension NativeMacRenderer {
         RenderTextLayout.font(for: text).capHeight
     }
 
-    /// How far below its top the first and the last baselines of `text` are, broken at `width`.
-    nonisolated public static func baselines(of text: RenderText, width: Double?) -> (first: Double, last: Double) {
-        RenderTextLayout.fitted(text, width: width).0.baselines(width: width)
+    /// The height AppKit gives to the line of a text field: that of `NSLayoutManager`, which rounds each part of the font.
+    ///
+    /// - Parameter isIdeal: Whether it is for a field that takes the size it likes, which is that of its letters.
+    nonisolated public static func fieldLineHeight(of text: RenderText, isIdeal: Bool = false) -> Double {
+        if isIdeal {
+            var letters = text
+            letters.string = "Ag"
+            // The space that a text style has below its letters counts only in the large ones.
+            if letters.fontSize <= 21 { letters.style = nil }
+            return size(of: letters, width: nil).height.rounded()
+        }
+        let font = RenderTextLayout.font(for: text)
+        // The parts of a text style add up to a whole height.
+        let leading = RenderLineMetrics.leading(of: text, font: font)
+        if leading != 0 { return (font.ascender - font.descender + leading).rounded() }
+        return Double(font.ascender.rounded() + (-font.descender).rounded() + font.leading.rounded())
     }
 
-    /// How `text` is set to fit `width`, with its minimum scale factor and tightening.
-    nonisolated public static func fit(of text: RenderText, width: Double) -> RenderTextFit {
-        RenderTextLayout.fitted(text, width: width).1
+    /// How far below its top the first and the last baselines of `text` are, broken at `width`.
+    nonisolated public static func baselines(of text: RenderText, width: Double?) -> (first: Double, last: Double) {
+        RenderTextMeasures.of(text).measure(width: width).baselines
+    }
+
+    /// How `text` is set to fit `width` and `height`, with its minimum scale factor and tightening.
+    nonisolated public static func fit(of text: RenderText, width: Double, height: Double? = nil) -> RenderTextFit {
+        RenderTextLayout.fitted(text, width: width, height: height).1
     }
 }
 #endif
