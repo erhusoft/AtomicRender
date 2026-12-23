@@ -626,7 +626,7 @@ import ImageIO
         let height: Double
     }
 
-    @MainActor private static var controlBitmapCache: [ControlBitmapKey: CachedControlBitmap] = [:]
+    private static let controlBitmapCache = DrawingCache<ControlBitmapKey, CachedControlBitmap>(limit: 32 << 20)
     private static let controlCacheMargin = 8.0
 
     /// Draws `control` with AppKit's own cells and controls, caching the rasterized bitmap by state and size
@@ -664,10 +664,7 @@ import ImageIO
                     drawControlDirect(control, in: RenderRect(x: margin, y: margin, width: rect.width, height: rect.height), context: offscreen)
                     if let image = offscreen.makeImage() {
                         let entry = CachedControlBitmap(image: image, width: Double(pixelW) / scale, height: Double(pixelH) / scale)
-                        if Self.controlBitmapCache.count >= 512 {
-                            Self.controlBitmapCache.removeAll(keepingCapacity: true)
-                        }
-                        Self.controlBitmapCache[key] = entry
+                        Self.controlBitmapCache.keep(entry, for: key, cost: image.byteCount)
                         cached = entry
                     } else {
                         cached = nil
@@ -1050,7 +1047,8 @@ import ImageIO
         }
     }
 
-    @MainActor private static var textLayoutCache: [TextLayoutCacheKey: CachedTextLayout] = [:]
+    /// So many texts.
+    private static let textLayoutCache = DrawingCache<TextLayoutCacheKey, CachedTextLayout>(limit: 1024)
 
     /// The lines of `text` as they are drawn in `rect`.
     private func layout(for text: RenderText, in rect: RenderRect) -> CachedTextLayout {
@@ -1071,10 +1069,7 @@ import ImageIO
         )
         if let cached = Self.textLayoutCache[key] { return cached }
         let layout = build()
-        if Self.textLayoutCache.count >= 1024 {
-            Self.textLayoutCache.removeAll(keepingCapacity: true)
-        }
-        Self.textLayoutCache[key] = layout
+        Self.textLayoutCache.keep(layout, for: key, cost: 1)
         return layout
     }
 
@@ -1144,7 +1139,7 @@ import ImageIO
         let scaleY: Int
     }
 
-    @MainActor private static var symbolImageCache: [SymbolCacheKey: CGImage] = [:]
+    private static let symbolImageCache = DrawingCache<SymbolCacheKey, CGImage>(limit: 16 << 20)
 
     private struct OutlineKey: Hashable {
         let model: SymbolModel.Key
@@ -1153,7 +1148,7 @@ import ImageIO
     }
 
     private nonisolated static let outlineLock = NSLock()
-    private nonisolated(unsafe) static var outlineCache: [OutlineKey: CGImage] = [:]
+    private nonisolated static let outlineCache = DrawingCache<OutlineKey, CGImage>(limit: 24 << 20)
 
     /// A symbol drawn for the very pixels it falls on, and where that image goes: in the space of the context, or in the
     /// pixels of the device for one that is turned.
@@ -1181,8 +1176,7 @@ import ImageIO
             guard var source = SymbolModel.model(for: model) else { return nil }
             if !source.suffices(pixels), let large = source.enlarged(model, for: pixels) { source = large }
             guard let made = draw(source) else { return nil }
-            if Self.outlineCache.count >= 512 { Self.outlineCache.removeAll(keepingCapacity: true) }
-            Self.outlineCache[key] = made
+            Self.outlineCache.keep(made, for: key, cost: made.byteCount)
             return made
         }
         guard matrix.b == 0, matrix.c == 0 else {
@@ -1294,10 +1288,7 @@ import ImageIO
             guard var cg = rasterized(image) else { return nil }
             // The other modes already carry their colors in the image.
             if mode == .monochrome, let resolvedTint { cg = tinted(cg, resolvedTint) ?? cg }
-            if Self.symbolImageCache.count >= 512 {
-                Self.symbolImageCache.removeAll(keepingCapacity: true)
-            }
-            Self.symbolImageCache[key] = cg
+            Self.symbolImageCache.keep(cg, for: key, cost: cg.byteCount)
             return cg
         }
     }

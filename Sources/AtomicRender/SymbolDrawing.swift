@@ -53,30 +53,40 @@ final class SymbolModel {
     let size: CGSize
 
     private nonisolated static let lock = NSLock()
-    private nonisolated(unsafe) static var models: [Key: SymbolModel?] = [:]
+    /// The models there are, and the symbols without one.
+    private nonisolated static let models = DrawingCache<Key, SymbolModel?>(limit: 16 << 20)
 
     nonisolated static func model(for key: Key) -> SymbolModel? {
         lock.lock()
         defer { lock.unlock() }
         if let known = models[key] { return known }
-        if models.count >= 160 { models.removeAll(keepingCapacity: true) }
-        let model = symbolBox(key, pointSize: 400).flatMap { box in
-            // The box is in whole pixels: the outline ends somewhere in the last one.
-            SymbolModel(key, pointSize: 200, size: CGSize(width: (box.width - 0.5) / 400, height: (box.height - 0.5) / 400), halvings: 2)
+        // What an app draws before it runs would otherwise keep its images for as long as it is open.
+        let model = autoreleasepool {
+            symbolBox(key, pointSize: 400, extra: spare).flatMap { box in
+                // The box is in whole pixels: the outline ends somewhere in the last one.
+                SymbolModel(key, pointSize: 200, size: CGSize(width: (box.width - 0.5) / 400, height: (box.height - 0.5) / 400), halvings: 2)
+            }
         }
-        models[key] = .some(model)
+        models.keep(model, for: key, cost: model.map { $0.levels.reduce(0) { $0 + $1.pixels.count } } ?? 0)
         return model
     }
+
+    /// How many pixels taller than it is a large symbol is drawn, all of which its outline takes.
+    ///
+    /// The system keeps for good the image of a symbol that is drawn at its very size, up to a megabyte for these.
+    private nonisolated static let spare = 1
 
     /// A model for an outline of `pixels`, larger than the ones that are kept.
     func enlarged(_ key: Key, for pixels: CGSize) -> SymbolModel? {
         let pointSize = (4 * max(pixels.width / size.width, pixels.height / size.height)).rounded()
-        return pointSize <= 3000 ? SymbolModel(key, pointSize: pointSize, size: size, halvings: 0) : nil
+        guard pointSize <= 3000 else { return nil }
+        return autoreleasepool { SymbolModel(key, pointSize: pointSize, size: size, halvings: 0) }
     }
 
     private nonisolated init?(_ key: Key, pointSize: Double, size: CGSize, halvings: Int) {
-        guard let image = Self.image(key, pointSize: pointSize), let box = Self.symbolBox(key, pointSize: pointSize) else { return nil }
-        let width = Int(image.size.width.rounded(.up)), height = Int(image.size.height.rounded(.up))
+        guard let image = Self.image(key, pointSize: pointSize),
+              let box = Self.symbolBox(key, pointSize: pointSize, extra: Self.spare) else { return nil }
+        let width = Int(image.size.width.rounded(.up)), height = Int(image.size.height.rounded(.up)) + Self.spare
         guard width > 0, height > 0 else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
         pixels.withUnsafeMutableBytes { Self.draw(image, in: $0, width: width, height: height, isColored: true, isDark: key.isDark) }
@@ -89,7 +99,8 @@ final class SymbolModel {
             Self.tint(&pixels, tint)
         }
         self.size = size
-        outline = CGRect(x: box.minX, y: box.maxY - size.height * pointSize, width: size.width * pointSize, height: size.height * pointSize)
+        let spare = Double(Self.spare), tall = size.height * pointSize * (box.height + spare) / box.height
+        outline = CGRect(x: box.minX, y: box.maxY + spare - tall, width: size.width * pointSize, height: tall)
         var levels = [Level(width: width, height: height, pixels: pixels)]
         for _ in 0..<halvings { levels.append(Self.half(levels[levels.count - 1], channels: channels)) }
         self.levels = levels
@@ -151,11 +162,11 @@ final class SymbolModel {
         NSGraphicsContext.restoreGraphicsState()
     }
 
-    /// The whole pixels the outline of a symbol takes in its image, from the top left corner.
-    nonisolated static func symbolBox(_ key: Key, pointSize: Double) -> CGRect? {
+    /// The whole pixels the outline of a symbol takes in its image, from the top left corner. It is drawn `extra` pixels taller.
+    nonisolated static func symbolBox(_ key: Key, pointSize: Double, extra: Int = 0) -> CGRect? {
         let plain = Key(name: key.name, weight: key.weight, scale: key.scale, variableValue: nil, colors: .monochrome, tint: nil, isDark: false)
         guard let image = image(plain, pointSize: pointSize) else { return nil }
-        let width = Int(image.size.width.rounded(.up)), height = Int(image.size.height.rounded(.up))
+        let width = Int(image.size.width.rounded(.up)), height = Int(image.size.height.rounded(.up)) + extra
         guard width > 0, height > 0 else { return nil }
         var pixels = [UInt8](repeating: 0, count: width * height)
         // A context with only opacity gets the box of the outline, filled, instead of the outline.
@@ -168,7 +179,7 @@ final class SymbolModel {
                 if let sooner = (0..<left).first(where: { isInk($0, y) }) { left = sooner }
                 if let later = (right + 1..<max(right + 1, width)).last(where: { isInk($0, y) }) { right = later }
             }
-            return CGRect(x: left, y: first / width, width: right + 1 - left, height: last / width + 1 - first / width)
+            return CGRect(x: left, y: first / width, width: right + 1 - left, height: max(1, last / width + 1 - first / width - extra))
         }
     }
 
@@ -329,7 +340,7 @@ extension NativeMacRenderer {
         defer { metricsLock.unlock() }
         if let known = metrics[key] { return known }
         if metrics.count >= 1024 { metrics.removeAll(keepingCapacity: true) }
-        let found = measured(key)
+        let found = autoreleasepool { measured(key) }
         metrics[key] = .some(found)
         return found
     }
