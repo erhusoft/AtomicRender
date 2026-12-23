@@ -11,16 +11,19 @@ import ImageIO
     public typealias ImageResolver = (RenderImage.Source) -> CGImage?
     private let imageResolver: ImageResolver?
     let textColorResolver: (RenderColor) -> RenderColor
+    /// Whether the colors are drawn as they are told.
+    private let keepsColors: Bool
     private let shadowOffsetYSign: Double
     /// The colors that the effects which change them work with: those of the screen for what is drawn on it.
     private let effectColorSpace: CGColorSpace
 
     public init(imageResolver: ImageResolver? = nil,
-                textColorResolver: @escaping (RenderColor) -> RenderColor = { $0 },
+                textColorResolver: ((RenderColor) -> RenderColor)? = nil,
                 shadowOffsetYSign: Double = -1, effectColorSpace: CGColorSpace? = nil) {
         self.effectColorSpace = effectColorSpace.flatMap { $0.model == .rgb ? $0 : nil } ?? CGColorSpace(name: CGColorSpace.sRGB)!
         self.imageResolver = imageResolver
-        self.textColorResolver = textColorResolver
+        self.textColorResolver = textColorResolver ?? { $0 }
+        keepsColors = textColorResolver == nil
         // AppKit window captures use the opposite shadow offset convention to other CGContext targets.
         self.shadowOffsetYSign = shadowOffsetYSign
     }
@@ -155,7 +158,8 @@ import ImageIO
                 context.restoreGState()
             case let .text(text, rect):
                 let clip = context.boundingBoxOfClipPath
-                if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
+                if !clip.isInfinite && !clip.intersects(rect.cgRect.insetBy(dx: -text.reach, dy: -text.reach))
+                    && !clip.intersects(extent(of: text, in: rect).cgRect) {
                     continue
                 }
                 draw(text, in: rect, context: context)
@@ -296,6 +300,29 @@ import ImageIO
         if missingImage { throw RenderError.imageUnavailable }
     }
 
+    /// Where `list` draws something else than `old`, as ``RenderDisplayList/changes(from:in:pixelScale:extent:)`` tells it.
+    public func changes(in list: RenderDisplayList, from old: RenderDisplayList, in bounds: RenderRect, pixelScale: Double) -> [RenderRect] {
+        list.changes(from: old, in: bounds, pixelScale: pixelScale, extent: extent)
+    }
+
+    /// Draws `list` again in `area`, which is on whole pixels, over what there was.
+    public func render(_ list: RenderDisplayList, onlyIn area: RenderRect, of target: CGContext) throws {
+        target.saveGState()
+        defer { target.restoreGState() }
+        target.clip(to: area.cgRect)
+        target.clear(area.cgRect)
+        try render(list.part(in: area, extent: extent), in: target)
+    }
+
+    /// Where `text` draws when it is set in `rect`: its letters may go past it.
+    private func extent(of text: RenderText, in rect: RenderRect) -> RenderRect {
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return rect }
+        let ink = layout(for: text, in: rect).ink
+        guard !ink.isNull, !ink.isInfinite else { return rect }
+        let left = min(0, ink.minX) - 1, top = min(0, ink.minY) - 1
+        return RenderRect(x: rect.x + left, y: rect.y + top, width: max(rect.width, ink.maxX) + 1 - left, height: max(rect.height, ink.maxY) + 1 - top)
+    }
+
     /// The size of a pixel of `context`.
     private func pixel(of context: CGContext) -> Double {
         let scale = min(abs(context.ctm.a), abs(context.ctm.d))
@@ -380,7 +407,8 @@ import ImageIO
             let visible = context.boundingBoxOfClipPath.applying(ctm).insetBy(dx: -spread, dy: -spread).integral
             device = device.intersection(visible)
         }
-        return device.isNull || device.isEmpty ? CGRect(x: 0, y: 0, width: 1, height: 1) : device
+        // What is not seen goes to a pixel outside of the target.
+        return device.isNull || device.isEmpty ? CGRect(x: -1, y: -1, width: 1, height: 1) : device
     }
 
     private func bitmap(_ device: CGRect) throws -> CGContext {
@@ -538,8 +566,10 @@ import ImageIO
         let bounds = context.boundingBoxOfClipPath
         let corners = [CGPoint(x: bounds.minX, y: bounds.minY), CGPoint(x: bounds.maxX, y: bounds.minY),
                        CGPoint(x: bounds.minX, y: bounds.maxY), CGPoint(x: bounds.maxX, y: bounds.maxY)]
-        let radius = corners.map { hypot($0.x - center.x, $0.y - center.y) }.max() ?? 0
-        guard radius.isFinite, radius > 0 else { return }
+        let reach = corners.map { hypot($0.x - center.x, $0.y - center.y) }.max() ?? 0
+        guard reach.isFinite, reach > 0 else { return }
+        // The same wedges for about any clip: the pixels between two of them would go to one or the other.
+        let radius = exp2(log2(reach).rounded(.up))
         func color(at t: Double) -> RenderColor {
             guard let after = stops.firstIndex(where: { $0.location >= t }) else { return stops[stops.count - 1].color }
             guard after > 0 else { return stops[0].color }
@@ -1031,8 +1061,8 @@ import ImageIO
                                                           resolve: textColorResolver)
             return CachedTextLayout(layout, width: width)
         }
-        // The colors of the parts depend on the appearance too.
-        guard text.runs.isEmpty else { return build() }
+        // The colors of the parts are not in the key.
+        guard keepsColors || text.runs.isEmpty else { return build() }
         let key = TextLayoutCacheKey(
             text: text,
             resolvedColor: resolvedColor,
