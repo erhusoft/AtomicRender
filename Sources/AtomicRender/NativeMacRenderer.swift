@@ -28,7 +28,7 @@ import ImageIO
         self.shadowOffsetYSign = shadowOffsetYSign
     }
 
-    private enum Scope { case state, layer, blur, mask, projection }
+    private enum Scope { case state, layer, blur, mask, projection, single }
 
     /// What an offscreen group does to its pixels before they are drawn back.
     private enum Filter {
@@ -75,14 +75,16 @@ import ImageIO
         // The clips in force that `context` does not have yet, but for the pixels around them; for each open scope, those
         // there were outside of it, and the context whose state was saved to apply them around it.
         var clips: [RoundedClip] = []
-        var outer: [(clips: [RoundedClip], context: CGContext?)] = []
+        var outer: [(clips: [RoundedClip], context: CGContext?, reachesAll: Bool)] = []
+        // Whether what is drawn is mixed in a way that also changes where it is not.
+        var reachesAll = false
         defer {
             // An error may leave scopes open; those of offscreen contexts are simply dropped with them.
             for index in outer.indices.reversed() {
                 if index < scopes.count, scopes[index].context === target {
                     let scope = scopes[index].scope
                     if scope == .layer { target.endTransparencyLayer() }
-                    if scope == .layer || scope == .state { target.restoreGState() }
+                    if scope == .layer || scope == .state || scope == .single { target.restoreGState() }
                 }
                 if outer[index].context === target { target.restoreGState() }
             }
@@ -92,7 +94,7 @@ import ImageIO
         }
         // A missing image leaves its place empty; it is reported once the rest of the frame has been drawn.
         var missingImage = false
-        for command in list.commands {
+        for (index, command) in list.commands.enumerated() {
             var clipped: CGContext?
             defer { clipped?.restoreGState() }
             switch command {
@@ -105,10 +107,10 @@ import ImageIO
                 clipped = context
                 for clip in crossed { context.apply(clip) }
             case .save:
-                outer.append((clips, nil))
+                outer.append((clips, nil, reachesAll))
             case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix:
                 // What is inside is drawn as one, and may end up elsewhere: the clips are for the whole of it.
-                outer.append((clips, clips.isEmpty ? nil : context))
+                outer.append((clips, clips.isEmpty ? nil : context, reachesAll))
                 guard !clips.isEmpty else { break }
                 context.saveGState()
                 for clip in clips { context.apply(clip) }
@@ -167,9 +169,7 @@ import ImageIO
                 draw(glyphs, at: CGPoint(x: place.x, y: place.y), in: context)
             case let .control(control, rect):
                 let clip = context.boundingBoxOfClipPath
-                if !clip.isInfinite && !clip.intersects(CGRect(x: rect.x - 12, y: rect.y - 12, width: rect.width + 24, height: rect.height + 24)) {
-                    continue
-                }
+                if !clip.isInfinite && !clip.intersects(rect.cgRect.insetBy(dx: -RenderControl.reach, dy: -RenderControl.reach)) { continue }
                 draw(control, in: rect, context: context)
             case let .image(image, rect):
                 let clip = context.boundingBoxOfClipPath
@@ -230,7 +230,9 @@ import ImageIO
                 context.clip(using: rule == .evenOdd ? .evenOdd : .winding)
                 context.setShouldAntialias(true)
             case let .opacity(alpha): context.setAlpha(alpha)
-            case let .blend(mode): context.setBlendMode(mode.cgBlendMode)
+            case let .blend(mode):
+                context.setBlendMode(mode.cgBlendMode)
+                reachesAll = mode.reachesAll
             case let .clipToMask(mask, bounds):
                 let (image, device) = try stencil(of: mask, bounds: bounds, in: context)
                 let ctm = context.ctm
@@ -249,36 +251,50 @@ import ImageIO
                     context.setShadow(offset: CGSize(width: x, height: context === target ? y * flip * shadowOffsetYSign : y),
                                       blur: shadow.blur * hypot(ctm.a, ctm.b), color: shadow.color.cgColor)
                 }
-                if let bounds {
-                    context.beginTransparencyLayer(in: bounds.cgRect, auxiliaryInfo: nil)
+                let isPlain = shadow == nil && !reachesAll
+                if isPlain, bounds == nil, isSingle(at: index, in: list, context: context) {
+                    // One drawing is faded or mixed the same by itself.
+                    scopes.append((.single, context))
+                    continue
+                }
+                reachesAll = false
+                // The whole of it is mixed, also where nothing was drawn.
+                if let bounds = bounds ?? (isPlain ? list.area(inScopeAt: index, extent: extent) : nil) {
+                    context.beginTransparencyLayer(in: context.pixels(around: bounds.cgRect), auxiliaryInfo: nil)
                 } else {
                     context.beginTransparencyLayer(auxiliaryInfo: nil)
                 }
                 scopes.append((.layer, context))
             case let .beginBlend(mode):
+                reachesAll = false
                 context.saveGState()
                 context.setBlendMode(mode.cgBlendMode)
                 context.beginTransparencyLayer(auxiliaryInfo: nil)
                 scopes.append((.layer, context))
             case .endLayer:
-                context.endTransparencyLayer(); context.restoreGState(); scopes.removeLast()
+                if scopes.removeLast().scope == .layer { context.endTransparencyLayer() }
+                context.restoreGState()
             case let .beginMask(mask, bounds):
+                reachesAll = false
                 let frame = try beginMask(mask, bounds: bounds, in: context)
                 blurs.append(frame)
                 scopes.append((.mask, context))
                 context = frame.offscreen
             case let .beginProjection(transform, bounds):
+                reachesAll = false
                 let frame = try beginOffscreen(.projection(transform, origin: bounds.cgRect.origin),
                                                spread: 0, bounds: bounds, in: context, clipsInput: false)
                 blurs.append(frame)
                 scopes.append((.projection, context))
                 context = frame.offscreen
             case let .beginBlur(radius, bounds):
+                reachesAll = false
                 let frame = try beginBlur(radius: radius, bounds: bounds, in: context)
                 blurs.append(frame)
                 scopes.append((.blur, context))
                 context = frame.offscreen
             case let .beginColorMatrix(matrix, bounds):
+                reachesAll = false
                 let frame = try beginOffscreen(.colorMatrix(matrix), spread: 0, bounds: bounds, in: context)
                 blurs.append(frame)
                 scopes.append((.blur, context))
@@ -294,6 +310,7 @@ import ImageIO
                 let around = outer.removeLast()
                 around.context?.restoreGState()
                 clips = around.clips
+                reachesAll = around.reachesAll
             default: break
             }
         }
@@ -323,6 +340,16 @@ import ImageIO
         return RenderRect(x: rect.x + left, y: rect.y + top, width: max(rect.width, ink.maxX) + 1 - left, height: max(rect.height, ink.maxY) + 1 - top)
     }
 
+    /// Whether the layer that begins at `index` has nothing more than a drawing that is mixed only once with what is behind.
+    private func isSingle(at index: Int, in list: RenderDisplayList, context: CGContext) -> Bool {
+        guard index + 2 < list.commands.count, case .endLayer = list.commands[index + 2] else { return false }
+        switch list.commands[index + 1] {
+        case let .control(_, rect): return Self.isKept(rect, in: context)
+        case .fill(_, .color, _): return true
+        default: return false
+        }
+    }
+
     /// The size of a pixel of `context`.
     private func pixel(of context: CGContext) -> Double {
         let scale = min(abs(context.ctm.a), abs(context.ctm.d))
@@ -340,7 +367,7 @@ import ImageIO
         case let .image(_, rect):
             return rect.cgRect
         case let .control(_, rect):
-            return rect.cgRect.insetBy(dx: -Self.controlCacheMargin, dy: -Self.controlCacheMargin)
+            return rect.cgRect.insetBy(dx: -RenderControl.reach, dy: -RenderControl.reach)
         case let .text(text, rect):
             guard text.runs.isEmpty else { return nil }
             return layout(for: text, in: rect).ink.offsetBy(dx: rect.x, dy: rect.y)
@@ -622,12 +649,17 @@ import ImageIO
 
     private struct CachedControlBitmap {
         let image: CGImage
-        let width: Double
-        let height: Double
+        /// Where it goes from the corner of the control, in points.
+        let place: CGRect
     }
 
     private static let controlBitmapCache = DrawingCache<ControlBitmapKey, CachedControlBitmap>(limit: 32 << 20)
-    private static let controlCacheMargin = 8.0
+
+    /// Whether what a control draws in `rect` is kept as an image.
+    private static func isKept(_ rect: RenderRect, in context: CGContext) -> Bool {
+        abs(context.ctm.b) < 0.001 && abs(context.ctm.c) < 0.001 && rect.width > 0 && rect.height > 0
+            && rect.width <= 600 && rect.height <= 200
+    }
 
     /// Draws `control` with AppKit's own cells and controls, caching the rasterized bitmap by state and size
     /// so repeated frames avoid allocating and tearing down AppKit views.
@@ -635,17 +667,14 @@ import ImageIO
         guard rect.width > 0, rect.height > 0 else { return }
         let ctm = context.ctm
         let scale = max(1.0, hypot(Double(ctm.a), Double(ctm.b)))
-        let isAxisAligned = abs(ctm.b) < 0.001 && abs(ctm.c) < 0.001
-        let canCache = isAxisAligned && rect.width <= 600 && rect.height <= 200
-
-        if canCache {
+        if Self.isKept(rect, in: context) {
             let key = ControlBitmapKey(
                 control: control,
                 width: Int((rect.width * 4).rounded()),
                 height: Int((rect.height * 4).rounded()),
                 scale: Int((scale * 100).rounded())
             )
-            let margin = Self.controlCacheMargin
+            let margin = RenderControl.reach
             let cached: CachedControlBitmap?
             if let hit = Self.controlBitmapCache[key] {
                 cached = hit
@@ -662,8 +691,10 @@ import ImageIO
                     offscreen.translateBy(x: 0, y: CGFloat(pixelH))
                     offscreen.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
                     drawControlDirect(control, in: RenderRect(x: margin, y: margin, width: rect.width, height: rect.height), context: offscreen)
-                    if let image = offscreen.makeImage() {
-                        let entry = CachedControlBitmap(image: image, width: Double(pixelW) / scale, height: Double(pixelH) / scale)
+                    if let (image, place) = offscreen.drawnPart() {
+                        let entry = CachedControlBitmap(image: image, place: CGRect(
+                            x: place.minX / scale - margin, y: place.minY / scale - margin,
+                            width: place.width / scale, height: place.height / scale))
                         Self.controlBitmapCache.keep(entry, for: key, cost: image.byteCount)
                         cached = entry
                     } else {
@@ -675,9 +706,9 @@ import ImageIO
             }
             if let cached {
                 context.saveGState()
-                context.translateBy(x: rect.x - margin, y: rect.y - margin + cached.height)
+                context.translateBy(x: rect.x + cached.place.minX, y: rect.y + cached.place.maxY)
                 context.scaleBy(x: 1, y: -1)
-                context.draw(cached.image, in: CGRect(x: 0, y: 0, width: cached.width, height: cached.height))
+                context.draw(cached.image, in: CGRect(origin: .zero, size: cached.place.size))
                 context.restoreGState()
                 return
             }
@@ -1298,6 +1329,37 @@ private extension CGContext {
     func apply(_ clip: RoundedClip) {
         addPath(clip.path)
         self.clip()
+    }
+
+    /// The whole pixels that `rect` touches, and one more around them.
+    func pixels(around rect: CGRect) -> CGRect {
+        guard !rect.isEmpty else { return rect }
+        return convertToUserSpace(convertToDeviceSpace(rect).insetBy(dx: -1, dy: -1).integral)
+    }
+
+    /// What was drawn on a bitmap, with a pixel around it, and where that is from its upper left corner: a clear pixel when
+    /// nothing was.
+    func drawnPart() -> (image: CGImage, place: CGRect)? {
+        guard let data else { return nil }
+        var left = width, top = height, right = -1, bottom = -1
+        for y in 0..<height {
+            let row = (data + y * bytesPerRow).assumingMemoryBound(to: UInt32.self)
+            guard let first = (0..<width).first(where: { row[$0] != 0 }) else { continue }
+            left = min(left, first)
+            right = max(right, (first..<width).last { row[$0] != 0 }!)
+            top = min(top, y)
+            bottom = y
+        }
+        if bottom < 0 { (left, top, right, bottom) = (0, 0, 0, 0) }
+        left = max(left - 1, 0); top = max(top - 1, 0); right = min(right + 1, width - 1); bottom = min(bottom + 1, height - 1)
+        let columns = right - left + 1, rows = bottom - top + 1
+        var pixels = Data(capacity: columns * rows * 4)
+        for y in top...bottom { pixels.append((data + y * bytesPerRow + left * 4).assumingMemoryBound(to: UInt8.self), count: columns * 4) }
+        guard let colorSpace, let provider = CGDataProvider(data: pixels as CFData),
+              let image = CGImage(width: columns, height: rows, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: columns * 4,
+                                  space: colorSpace, bitmapInfo: bitmapInfo, provider: provider, decode: nil,
+                                  shouldInterpolate: true, intent: .defaultIntent) else { return nil }
+        return (image, CGRect(x: left, y: top, width: columns, height: rows))
     }
 }
 

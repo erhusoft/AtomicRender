@@ -270,6 +270,29 @@ private struct Comparison {
     }
 }
 
+extension RenderDisplayList {
+    /// Where all that is in the scope that the command at `index` opens is drawn, in the coordinates around it; `nil` when it
+    /// may be anywhere.
+    func area(inScopeAt index: Int, extent: @escaping RenderTextExtent) -> RenderRect? {
+        var place = RenderPlace(extent: extent), depth = 0
+        var all: RenderRect?
+        for command in commands[(index + 1)...] {
+            if command.opensScope {
+                if place.reachesAll(command) { return nil }
+                depth += 1
+            } else if command.closesScope {
+                if depth == 0 { break }
+                depth -= 1
+            } else if let area = place.area(of: command) {
+                all = all?.union(area) ?? area
+            }
+            place.pass(command)
+        }
+        guard let all else { return RenderRect(x: 0, y: 0, width: 0, height: 0) }
+        return all.width < 1e6 && all.height < 1e6 ? all : nil
+    }
+}
+
 /// Where what the commands of a list draw ends up, going through them in order.
 private struct RenderPlace {
     /// A shadow or a blur, which take what is drawn inside further, and the clip around them.
@@ -434,7 +457,7 @@ private extension RenderCommand {
             return RenderRect(x: place.x + left, y: place.y + line.baseline - line.ascent, width: right - left,
                               height: line.ascent + line.descent).insetBy(-glyphs.lines.text.reach)
         case let .control(_, rect):
-            return rect.insetBy(-12)
+            return rect.insetBy(-RenderControl.reach)
         case let .image(image, rect):
             guard let ink = image.symbolInk else { return rect.insetBy(-2) }
             return rect.union(RenderRect(x: rect.x + ink.x * rect.width, y: rect.y + ink.y * rect.height,
@@ -458,7 +481,7 @@ extension RenderText {
     }
 }
 
-private extension RenderBlendMode {
+extension RenderBlendMode {
     /// Whether it also changes what is behind where nothing is drawn.
     var reachesAll: Bool {
         switch self {

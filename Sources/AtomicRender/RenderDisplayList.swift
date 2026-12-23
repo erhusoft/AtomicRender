@@ -331,7 +331,8 @@ public enum RenderCommand: Equatable, Sendable {
     case clipAliased(RenderPath, rule: RenderFillRule = .nonZero)
     case opacity(Double)
     /// Opacity and shadow apply to the group as a whole. Must be closed by endLayer.
-    /// Nothing is drawn outside of `bounds`, in the current coordinates, but for the shadow.
+    /// Nothing is drawn outside of `bounds`, in the current coordinates, but for the shadow. Without them, the backend finds
+    /// how far what is inside goes.
     case beginLayer(opacity: Double = 1, shadow: RenderShadow? = nil, bounds: RenderRect? = nil)
     case endLayer
     /// How each of the drawings that follow, up to the matching restore, mixes with what is behind it.
@@ -388,6 +389,9 @@ public enum RenderError: Error, Equatable {
 
 /// The bezel of a native control: the platform draws it, so that it looks as its own controls do. Labels are drawn apart.
 public struct RenderControl: Hashable, Sendable {
+    /// How far around its place a control may draw.
+    static let reach = 8.0
+
     public enum Kind: Hashable, Sendable {
         /// A rounded push button.
         case pushButton

@@ -163,6 +163,36 @@ import Darwin
         return worst
     }
 
+    /// Layers are only as large as what is in them, which has to come out as when they are as large as the canvas.
+    @Test(arguments: 0..<60) func layersHoldAllThatIsInThem(seed: Int) throws {
+        var dice = Dice(state: UInt64(seed) &* 104_729 &+ 5)
+        for _ in 0..<20 { _ = dice.next() }
+        let renderer = NativeMacRenderer(), everywhere = RenderRect(x: -1000, y: -1000, width: 3000, height: 3000)
+        for _ in 0..<6 {
+            var list: [RenderCommand] = [square(0, 0, 160, .init(red: 0.9, green: 0.95, blue: 1))]
+            for _ in 0..<4 {
+                let inside = Bool.random(using: &dice) ? [leaf(&dice)] : node(&dice, depth: 3) + node(&dice, depth: 2)
+                list += [.save, .transform(.init(a: 1, d: 1, tx: .random(in: 0...1, using: &dice), ty: .random(in: 0...1, using: &dice))),
+                         .beginLayer(opacity: 0.6)] + inside + [.endLayer, .restore]
+            }
+            let tight = try canvas(), wide = try canvas()
+            try renderer.render(.init(commands: list), in: tight)
+            try renderer.render(.init(commands: list.map {
+                if case let .beginLayer(opacity, nil, nil) = $0 { .beginLayer(opacity: opacity, bounds: everywhere) } else { $0 }
+            }), in: wide)
+            let (worst, place) = try difference(tight, wide)
+            #expect(worst <= 2, "at \(place)")
+        }
+    }
+
+    @Test func largeLettersAreNotCutByTheirLayer() throws {
+        let text = RenderCommand.text(RenderText("Áfjg", fontSize: 110, color: red), in: .init(x: 30, y: 60, width: 60, height: 20))
+        let tight = try canvas(), wide = try canvas(), renderer = NativeMacRenderer()
+        try renderer.render(.init(commands: [.beginLayer(opacity: 0.5), text, .endLayer]), in: tight)
+        try renderer.render(.init(commands: [.beginLayer(opacity: 0.5, bounds: all), text, .endLayer]), in: wide)
+        #expect(try difference(tight, wide).0 == 0)
+    }
+
     /// Changes something of a list time and again, and draws only that, over what there was.
     @Test(arguments: 0..<40) func drawingOnlyWhatChangesLeavesTheSamePixels(seed: Int) throws {
         var dice = Dice(state: UInt64(seed) &* 7919 &+ 17)
