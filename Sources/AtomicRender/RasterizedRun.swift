@@ -22,16 +22,23 @@ enum RasterizedRun {
     /// The run that starts at `start`; `area` tells where a text is drawn.
     @MainActor static func find(in commands: [RenderCommand], from start: Int, area: (RenderCommand) -> CGRect?) -> Run {
         var run = Run(end: start)
-        guard start < commands.count, isPlain(commands[start]) else { return run }
+        guard start < commands.count, isPlain(commands[start]) || shadowed(commands[start...]) != nil else { return run }
         var places: [CGRect] = []
         var index: Int = start
         while index < commands.count {
             let command = commands[index]
-            if isPlain(command) {
+            if let (shadow, shape) = shadowed(commands[index...]) {
+                let area = bounds(of: shape), moved = area.offsetBy(dx: shadow.offset.x, dy: shadow.offset.y).insetBy(dx: -2 * shadow.blur, dy: -2 * shadow.blur)
+                if places.contains(where: { $0.intersects(area) || $0.intersects(moved) }) { break }
+                run.count += 4
+                index += 3
+                run.end = index
+                continue
+            } else if isPlain(command) {
                 if !places.isEmpty, places.contains(where: { touches(command, $0) }) { break }
                 run.count += 1
                 run.end = index + (1 as Int)
-            } else if case .text = command, places.count < 32, let place = area(command) {
+            } else if case .text = command, places.count < 256, let place = area(command) {
                 places.append(place.insetBy(dx: -2, dy: -2))
                 run.others.insert(index)
             } else {
@@ -42,6 +49,14 @@ enum RasterizedRun {
         // Those after the last of the shapes are not in it.
         run.others = run.others.filter { $0 < run.end }
         return run
+    }
+
+    /// The shape with a shadow that `commands` start with, when they draw nothing else in the group.
+    private static func shadowed(_ commands: ArraySlice<RenderCommand>) -> (RenderShadow, RenderCommand)? {
+        let start = commands.startIndex
+        guard commands.count >= 3, case let .beginLayer(1, shadow?, _) = commands[start], shadow.blur > 0,
+              case .fill(_, .color, _) = commands[start + 1], case .endLayer = commands[start + 2] else { return nil }
+        return (shadow, commands[start + 1])
     }
 
     /// Whether a line or a shape may reach `place`.
@@ -73,7 +88,20 @@ enum RasterizedRun {
         // How long Core Graphics and this take, in billionths of a second: a shape by each of the pixels around it.
         var area = CGRect.null, oneByOne = 0.0, atOnce = 0.0
         let visible = seen.isInfinite ? nil : seen.applying(ctm).integral
-        for command in commands where isPlain(command) {
+        for index in commands.indices {
+            let command = commands[index]
+            if let (shadow, shape) = shadowed(commands[index...]) {
+                // Not turned, as the shadow is not either.
+                guard ctm.b == 0, ctm.c == 0, ctm.a > 0, ctm.d < 0 else { return false }
+                var box = bounds(of: shape).offsetBy(dx: shadow.offset.x, dy: shadow.offset.y).insetBy(dx: -2 * shadow.blur, dy: -2 * shadow.blur).applying(ctm)
+                if let visible { box = box.intersection(visible) }
+                guard !box.isNull else { continue }
+                guard box.width.isFinite, box.height.isFinite else { return false }
+                oneByOne += 15000 + box.width * box.height * 4
+                atOnce += 3000 + box.width * box.height * 0.7
+                area = area.union(box)
+            }
+            guard isPlain(command) else { continue }
             var box = bounds(of: command).applying(ctm).insetBy(dx: -1, dy: -1)
             if let visible { box = box.intersection(visible) }
             guard !box.isNull else { continue }
@@ -107,8 +135,18 @@ enum RasterizedRun {
             colors[color] = raw
             return raw
         }
-        for command in commands {
+        for index in commands.indices {
+            let command = commands[index]
             switch command {
+            case .beginLayer:
+                guard let (shadow, shape) = shadowed(commands[index...]), case let .fill(path, .color(cast), rule) = shape else { return false }
+                var color = shadow.color
+                color.alpha *= cast.alpha
+                guard let color = raw(color), let kept = KeptShadows.shadow(of: path, rule: rule, blur: shadow.blur, bounds: bounds(of: shape), space: space)
+                else { return false }
+                let frame = kept.place.offsetBy(dx: shadow.offset.x, dy: shadow.offset.y)
+                let first = place(RenderPoint(x: frame.minX, y: frame.minY)), last = place(RenderPoint(x: frame.maxX, y: frame.maxY))
+                raster.add(kept.mask, left: first.x, top: first.y, right: last.x, bottom: last.y, color: color)
             case let .fill(path, .color(color), rule):
                 guard let color = raw(color) else { return false }
                 raster.addShape(path.elements, rule: rule, color: color, place: place)

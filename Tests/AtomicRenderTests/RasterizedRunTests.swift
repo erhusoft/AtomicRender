@@ -118,6 +118,21 @@ import CoreGraphics
         }
     }
 
+    /// A shadow is kept at one size, and drawn at any other from there.
+    @Test(arguments: [0.4, 0.773, 1, 1.37, 2, 3.1]) func shadowsLookTheSame(scale: Double) throws {
+        for (name, blur, offset, radius) in [("small", 4.0, RenderPoint(x: 0, y: 0), 6.0), ("moved", 9, .init(x: 3, y: 5), 12), ("wide", 24, .init(x: 0, y: 8), 0)] {
+            var dice = Dice(state: 7)
+            let commands = (0..<12).flatMap { index -> [RenderCommand] in
+                let rect = RenderRect(x: Double(index % 4) * 95 + dice.next(4...30), y: Double(index / 4) * 95 + dice.next(4...30), width: dice.next(40...60), height: dice.next(20...50))
+                return [.beginLayer(shadow: .init(offset: offset, blur: blur, color: .init(red: 0.1, green: 0, blue: 0.2, alpha: 0.5))),
+                        .fill(index % 3 == 0 ? .ellipse(in: rect) : .roundedRect(rect, radius: radius), paint: dice.color(index % 2 == 0 ? 1...1 : 0.4...0.9)), .endLayer]
+            }
+            let ground = RenderCommand.fill(.rect(.init(x: 0, y: 0, width: 400, height: 300)), paint: .color(.init(red: 0.6, green: 0.85, blue: 0.95)))
+            let (most, mean) = try difference([ground] + commands, scale: scale)
+            #expect(most <= 14 && mean < 1.6, "\(name): \(most), \(mean)")
+        }
+    }
+
     @Test func itDoesNotDependOnTheBands() {
         var raster = DrawingRaster(width: 300, height: 200)
         for (index, shape) in (Self.lines(200) + Self.shapes(200, size: 3...40)).enumerated() {

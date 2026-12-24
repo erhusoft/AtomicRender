@@ -17,13 +17,13 @@ struct DrawingRaster {
     static let workers = 4
 
     fileprivate struct Item {
-        enum Kind { case line, shape, alternateShape }
+        enum Kind { case line, shape, alternateShape, mask }
         var kind: Kind
-        /// Its edges, or the line itself: four coordinates each.
+        /// Its edges, or the line itself: four coordinates each. For a mask, which one it is.
         var first: Int
         var count: Int
         var color: RasterColor
-        /// For a line, where its color with each part of a pixel covered is.
+        /// For a line or a mask, where its color with each part of a pixel covered is.
         var shades = 0
         var left, top, right, bottom: Float
         var width: Float = 0
@@ -39,6 +39,7 @@ struct DrawingRaster {
     private var coordinates: [Float] = []
     private var shades: [UInt32] = []
     private var shadesOf: [RasterColor: Int] = [:]
+    private var masks: [RasterMask] = []
 
     init(width: Int, height: Int) {
         self.width = width
@@ -56,13 +57,27 @@ struct DrawingRaster {
                         left: min(ax, bx) - reach, top: min(ay, by) - reach, right: max(ax, bx) + reach, bottom: max(ay, by) + reach)
         item.width = Float(width)
         if let dash { (item.on, item.off, item.phase) = (Float(dash.on), Float(dash.off), Float(phase)) }
-        if let known = shadesOf[color] { item.shades = known } else {
-            item.shades = shades.count
-            shadesOf[color] = shades.count
-            for level in 0...255 { shades.append(color.covering(level)) }
-        }
+        item.shades = shades(of: color)
         coordinates.append(ax); coordinates.append(ay); coordinates.append(bx); coordinates.append(by)
         append(item)
+    }
+
+    /// Where the color is with each part of a pixel covered.
+    private mutating func shades(of color: RasterColor) -> Int {
+        if let known = shadesOf[color] { return known }
+        let first = shades.count
+        shadesOf[color] = first
+        for level in 0...255 { shades.append(color.covering(level)) }
+        return first
+    }
+
+    /// Adds a color as strong as `mask` tells, drawn larger or smaller to fill a rectangle.
+    mutating func add(_ mask: RasterMask, left: Double, top: Double, right: Double, bottom: Double, color: RasterColor) {
+        guard left < right, top < bottom, right > 0, bottom > 0, left < Double(width), top < Double(height) else { return }
+        var item = Item(kind: .mask, first: masks.count, count: 1, color: color, left: Float(left), top: Float(top), right: Float(right), bottom: Float(bottom))
+        item.shades = shades(of: color)
+        masks.append(mask)
+        items.append(item)
     }
 
     /// Adds what is inside of a path, with each of its points where `place` tells.
@@ -136,7 +151,7 @@ struct DrawingRaster {
         items.withUnsafeBufferPointer { items in
             coordinates.withUnsafeBufferPointer { coordinates in
                 shades.withUnsafeBufferPointer { shades in
-                    let band = RasterBand(pixels: pixels, width: width, items: items, coordinates: coordinates.baseAddress!, shades: shades.baseAddress)
+                    let band = RasterBand(pixels: pixels, width: width, items: items, coordinates: coordinates.baseAddress, shades: shades.baseAddress, masks: masks)
                     // Several for each one that draws, as some have more to draw and some go slower.
                     let workers = max(1, min(workers, ProcessInfo.processInfo.activeProcessorCount)), height = height
                     let count = max(1, min(bands ?? workers * 8, height / 16))
@@ -168,6 +183,21 @@ private final class NextBand: @unchecked Sendable {
     }
 }
 
+/// How much of a color there is at each place, from 0 to 255, by rows from the top.
+final class RasterMask: @unchecked Sendable {
+    let width: Int
+    let height: Int
+    fileprivate let levels: UnsafeMutablePointer<UInt8>
+
+    init(width: Int, height: Int, level: (Int) -> UInt8) {
+        (self.width, self.height) = (width, height)
+        levels = .allocate(capacity: width * height)
+        for index in 0..<width * height { levels[index] = level(index) }
+    }
+
+    deinit { levels.deallocate() }
+}
+
 /// A color to draw with: its components times its alpha, up to 65536.
 struct RasterColor: Hashable {
     fileprivate var red, green, blue, alpha: UInt32
@@ -193,8 +223,9 @@ private struct RasterBand: @unchecked Sendable {
     let pixels: UnsafeMutablePointer<UInt32>
     let width: Int
     let items: UnsafeBufferPointer<DrawingRaster.Item>
-    let coordinates: UnsafePointer<Float>
+    let coordinates: UnsafePointer<Float>?
     let shades: UnsafePointer<UInt32>?
+    let masks: [RasterMask]
 
     func draw(_ rows: Range<Int>) {
         var cells: UnsafeMutablePointer<Float>?
@@ -203,10 +234,57 @@ private struct RasterBand: @unchecked Sendable {
             guard item.bottom > Float(rows.lowerBound), item.top < Float(rows.upperBound) else { continue }
             if item.kind == .line {
                 drawLine(item, in: rows)
+            } else if item.kind == .mask {
+                drawMask(item, in: rows)
             } else {
                 let room = cells ?? .allocate(capacity: rows.count * (width + 2))
                 cells = room
                 drawShape(item, in: rows, cells: room)
+            }
+        }
+    }
+
+    // MARK: Masks
+
+    /// Between the places of the mask the levels go from one to the next.
+    private func drawMask(_ item: DrawingRaster.Item, in rows: Range<Int>) {
+        guard let shades else { return }
+        let mask = masks[item.first], tones = shades + item.shades
+        let top = max(rows.lowerBound, Int(item.top.rounded(.down))), bottom = min(rows.upperBound, Int(item.bottom.rounded(.up)))
+        let left = Int(max(0, item.left.rounded(.down))), right = Int(min(Float(width), item.right.rounded(.up)))
+        guard top < bottom, left < right else { return }
+        let across = Float(mask.width) / (item.right - item.left), down = Float(mask.height) / (item.bottom - item.top)
+        let last = Float(mask.width - 1), lowest = Float(mask.height - 1)
+        let edge = SIMD4<Float>(repeating: last), next = SIMD4<Float>(0, 1, 2, 3) * across, start: Float = (0.5 - item.left) * across - 0.5
+        withUnsafeTemporaryAllocation(of: Float.self, capacity: mask.width + 1) { (room: UnsafeMutableBufferPointer<Float>) -> Void in
+            let line: UnsafeMutablePointer<Float> = room.baseAddress!
+            for row in top..<bottom {
+                let y = min(max((Float(row) + 0.5 - item.top) * down - 0.5, 0), lowest), above = Int(y), part = y - Float(above)
+                let a = mask.levels + above * mask.width, b = mask.levels + min(above + 1, mask.height - 1) * mask.width
+                for column in 0..<mask.width {
+                    let one = Float(a[column]), other = Float(b[column])
+                    line[column] = one + (other - one) * part
+                }
+                line[mask.width] = line[mask.width - 1]
+                let pixels: UnsafeMutablePointer<UInt32> = pixels + row * width
+                var column = left
+                while column + 4 <= right {
+                    let x: SIMD4<Float> = least(greatest(next + (Float(column) * across + start), .zero), edge)
+                    let before: SIMD4<Int32> = whole(x), part: SIMD4<Float> = x - SIMD4<Float>(before)
+                    let from = SIMD4<Float>(line[Int(before.x)], line[Int(before.y)], line[Int(before.z)], line[Int(before.w)])
+                    let to = SIMD4<Float>(line[Int(before.x) + 1], line[Int(before.y) + 1], line[Int(before.z) + 1], line[Int(before.w) + 1])
+                    let levels: SIMD4<Int32> = whole(from + (to - from) * part + 0.5)
+                    let colors = SIMD4<UInt32>(tones[Int(levels.x)], tones[Int(levels.y)], tones[Int(levels.z)], tones[Int(levels.w)])
+                    let four = UnsafeMutableRawPointer(pixels + column)
+                    four.storeBytes(of: Self.mixed(colors, over: four.loadUnaligned(as: SIMD4<UInt32>.self)), as: SIMD4<UInt32>.self)
+                    column += 4
+                }
+                while column < right {
+                    let x = min(max(Float(column) * across + start, 0), last), before = Int(x)
+                    let level: Float = line[before] + (line[before + 1] - line[before]) * (x - Float(before))
+                    Self.mix(tones[Int(level + 0.5)], over: pixels + column)
+                    column += 1
+                }
             }
         }
     }
@@ -218,7 +296,7 @@ private struct RasterBand: @unchecked Sendable {
     private func drawShape(_ item: DrawingRaster.Item, in rows: Range<Int>, cells: UnsafeMutablePointer<Float>) {
         let top = max(rows.lowerBound, Int(item.top.rounded(.down))), bottom = min(rows.upperBound, Int(item.bottom.rounded(.up)))
         let left = Int(max(0, item.left.rounded(.down))), right = Int(min(Float(width), item.right.rounded(.up)))
-        guard top < bottom, left < right else { return }
+        guard let coordinates, top < bottom, left < right else { return }
         let stride = right - left + 2
         cells.update(repeating: 0, count: (bottom - top) * stride)
         for index in 0..<item.count {
@@ -310,7 +388,7 @@ private struct RasterBand: @unchecked Sendable {
 
     /// Goes along the line by columns, or by rows when it is steep, and shares its thickness among the pixels across it.
     private func drawLine(_ item: DrawingRaster.Item, in rows: Range<Int>) {
-        guard let shades else { return }
+        guard let shades, let coordinates else { return }
         let line = coordinates + item.first, tones = shades + item.shades
         let isSteep = abs(line[2] - line[0]) < abs(line[3] - line[1])
         var (a0, b0, a1, b1) = isSteep ? (line[1], line[0], line[3], line[2]) : (line[0], line[1], line[2], line[3])
