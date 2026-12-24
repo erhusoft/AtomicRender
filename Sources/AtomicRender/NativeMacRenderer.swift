@@ -17,6 +17,9 @@ import ImageIO
     /// The colors that the effects which change them work with: those of the screen for what is drawn on it.
     private let effectColorSpace: CGColorSpace
 
+    /// Whether the groups with a shadow that do not change are kept.
+    private var keepsLayers = true
+
     public init(imageResolver: ImageResolver? = nil,
                 textColorResolver: ((RenderColor) -> RenderColor)? = nil,
                 shadowOffsetYSign: Double = -1, effectColorSpace: CGColorSpace? = nil) {
@@ -75,9 +78,15 @@ import ImageIO
         // The clips in force that `context` does not have yet, but for the pixels around them; for each open scope, those
         // there were outside of it, and the context whose state was saved to apply them around it.
         var clips: [RoundedClip] = []
-        var outer: [(clips: [RoundedClip], context: CGContext?, reachesAll: Bool)] = []
+        var outer: [(clips: [RoundedClip], context: CGContext?, reachesAll: Bool, isPlain: Bool)] = []
         // Whether what is drawn is mixed in a way that also changes where it is not.
         var reachesAll = false
+        // Whether each thing goes over what there is as it comes, neither faded nor mixed in another way.
+        var isPlain = true
+        // Up to where the list was drawn at once, or found to be better drawn one by one.
+        var drawn = 0, looked = 0
+        // What else there was in that part, which goes over it.
+        var drawnLater: Set<Int> = []
         defer {
             // An error may leave scopes open; those of offscreen contexts are simply dropped with them.
             for index in outer.indices.reversed() {
@@ -95,6 +104,26 @@ import ImageIO
         // A missing image leaves its place empty; it is reported once the rest of the frame has been drawn.
         var missingImage = false
         for (index, command) in list.commands.enumerated() {
+            if index < drawn, !drawnLater.contains(index) { continue }
+            if index >= looked, isPlain {
+                let run = RasterizedRun.find(in: list.commands, from: index, area: area)
+                looked = run.end
+                if run.count >= RasterizedRun.fewest, RasterizedRun.draw(list.commands[index..<looked], in: context, clippedTo: clips) {
+                    (drawn, drawnLater) = (looked, run.others)
+                    continue
+                }
+            }
+            // In another group the last bit of each pixel would be mixed more than once.
+            if keepsLayers, keepsColors, isPlain, clips.isEmpty, scopes.allSatisfy({ $0.scope == .state }),
+               case let .beginLayer(opacity, shadow?, _) = command, let end = KeptLayers.end(of: list.commands, from: index),
+               let area = list.area(inScopeAt: index, extent: extent) {
+                let group = list.commands[index...end]
+                let images = images(in: group)
+                if KeptLayers.draw(group, images: images, opacity: opacity, shadow: shadow, area: area, in: context, draw: { try drawApart(group, in: $0) }) {
+                    (drawn, looked, drawnLater) = (end + 1, end + 1, [])
+                    continue
+                }
+            }
             var clipped: CGContext?
             defer { clipped?.restoreGState() }
             switch command {
@@ -107,10 +136,11 @@ import ImageIO
                 clipped = context
                 for clip in crossed { context.apply(clip) }
             case .save:
-                outer.append((clips, nil, reachesAll))
+                outer.append((clips, nil, reachesAll, isPlain))
             case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix:
                 // What is inside is drawn as one, and may end up elsewhere: the clips are for the whole of it.
-                outer.append((clips, clips.isEmpty ? nil : context, reachesAll))
+                outer.append((clips, clips.isEmpty ? nil : context, reachesAll, isPlain))
+                isPlain = true
                 guard !clips.isEmpty else { break }
                 context.saveGState()
                 for clip in clips { context.apply(clip) }
@@ -229,10 +259,13 @@ import ImageIO
                 context.addPath(path.cgPath)
                 context.clip(using: rule == .evenOdd ? .evenOdd : .winding)
                 context.setShouldAntialias(true)
-            case let .opacity(alpha): context.setAlpha(alpha)
+            case let .opacity(alpha):
+                context.setAlpha(alpha)
+                isPlain = false
             case let .blend(mode):
                 context.setBlendMode(mode.cgBlendMode)
                 reachesAll = mode.reachesAll
+                isPlain = false
             case let .clipToMask(mask, bounds):
                 let (image, device) = try stencil(of: mask, bounds: bounds, in: context)
                 let ctm = context.ctm
@@ -251,15 +284,16 @@ import ImageIO
                     context.setShadow(offset: CGSize(width: x, height: context === target ? y * flip * shadowOffsetYSign : y),
                                       blur: shadow.blur * hypot(ctm.a, ctm.b), color: shadow.color.cgColor)
                 }
-                let isPlain = shadow == nil && !reachesAll
-                if isPlain, bounds == nil, isSingle(at: index, in: list, context: context) {
+                let isOnlyFaded = shadow == nil && !reachesAll
+                if isOnlyFaded, bounds == nil, isSingle(at: index, in: list, context: context) {
                     // One drawing is faded or mixed the same by itself.
                     scopes.append((.single, context))
+                    isPlain = false
                     continue
                 }
                 reachesAll = false
                 // The whole of it is mixed, also where nothing was drawn.
-                if let bounds = bounds ?? (isPlain ? list.area(inScopeAt: index, extent: extent) : nil) {
+                if let bounds = bounds ?? (isOnlyFaded ? list.area(inScopeAt: index, extent: extent) : nil) {
                     context.beginTransparencyLayer(in: context.pixels(around: bounds.cgRect), auxiliaryInfo: nil)
                 } else {
                     context.beginTransparencyLayer(auxiliaryInfo: nil)
@@ -311,11 +345,34 @@ import ImageIO
                 around.context?.restoreGState()
                 clips = around.clips
                 reachesAll = around.reachesAll
+                isPlain = around.isPlain
             default: break
             }
         }
         if missingImage { throw RenderError.imageUnavailable }
     }
+
+    /// The images that the resolver gives for those in `commands`.
+    private func images(in commands: ArraySlice<RenderCommand>) -> [CGImage?] {
+        guard let imageResolver else { return [] }
+        return commands.flatMap { command -> [CGImage?] in
+            switch command {
+            case let .image(image, _): [imageResolver(image.source)]
+            case let .beginMask(mask, _), let .clipToMask(mask, _): images(in: mask.commands[...])
+            default: []
+            }
+        }
+    }
+
+    /// Draws a group in a bitmap of our own.
+    private func drawApart(_ group: ArraySlice<RenderCommand>, in bitmap: CGContext) throws {
+        var renderer = NativeMacRenderer(imageResolver: imageResolver, effectColorSpace: effectColorSpace)
+        renderer.keepsLayers = false
+        try renderer.render(RenderDisplayList(commands: Array(group)), in: bitmap)
+    }
+
+    /// Has everything drawn again from what it is told by, as when the appearance of the system changes.
+    public static func forgetDrawings() { KeptLayers.forget() }
 
     /// Where `list` draws something else than `old`, as ``RenderDisplayList/changes(from:in:pixelScale:extent:)`` tells it.
     public func changes(in list: RenderDisplayList, from old: RenderDisplayList, in bounds: RenderRect, pixelScale: Double) -> [RenderRect] {

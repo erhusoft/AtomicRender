@@ -404,7 +404,7 @@ private struct RenderPlace {
     }
 }
 
-private extension RenderCommand {
+extension RenderCommand {
     var opensScope: Bool {
         switch self {
         case .save, .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix: true
