@@ -28,6 +28,8 @@ public enum RenderPaint: Hashable, Sendable {
     case radialGradient(stops: [RenderGradientStop], center: RenderPoint, startRadius: Double, endRadius: Double, heightScale: Double = 1)
     /// Turns around `center`, clockwise on screen, starting at `angle` radians from the positive x axis.
     case conicGradient(stops: [RenderGradientStop], center: RenderPoint, angle: Double)
+    /// The colors a function of the app gives. Without it, or when it takes other arguments, nothing is painted.
+    indirect case shader(RenderShader)
 }
 
 public enum RenderFillRule: Equatable, Sendable { case nonZero, evenOdd }
@@ -159,6 +161,7 @@ public struct RenderTextGradient: Hashable, Sendable {
             return .radialGradient(stops: stops, center: placed(center), startRadius: start * rect.width,
                                    endRadius: end * rect.width, heightScale: rect.height / rect.width)
         case let .conicGradient(stops, center, angle): return .conicGradient(stops: stops, center: placed(center), angle: angle)
+        case let .shader(shader): return .shader(shader.over(rect))
         }
     }
 }
@@ -354,6 +357,10 @@ public enum RenderCommand: Equatable, Sendable {
     /// region it covers, in the current coordinates.
     case beginColorMatrix(RenderColorMatrix, bounds: RenderRect)
     case endColorMatrix
+    /// What follows, up to the matching endFilter, is drawn apart and changed by the filter. `bounds` is the region it
+    /// covers, in the current coordinates; the filter may reach further.
+    indirect case beginFilter(RenderFilter, bounds: RenderRect)
+    case endFilter
 }
 
 /// A 4×5 matrix that maps each straight (not premultiplied) color to a new one: every output component is the dot

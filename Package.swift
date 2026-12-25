@@ -7,6 +7,6 @@ let package = Package(
     products: [.library(name: "AtomicRender", targets: ["AtomicRender"])],
     targets: [
         .target(name: "AtomicRender"),
-        .testTarget(name: "AtomicRenderTests", dependencies: ["AtomicRender"]),
+        .testTarget(name: "AtomicRenderTests", dependencies: ["AtomicRender"], exclude: ["Fixtures"]),
     ]
 )

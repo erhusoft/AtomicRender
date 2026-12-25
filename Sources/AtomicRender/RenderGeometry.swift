@@ -18,7 +18,7 @@ public struct RenderRect: Hashable, Sendable {
 }
 
 /// The affine transform x' = ax + cy + tx, y' = bx + dy + ty.
-public struct RenderTransform: Equatable, Sendable {
+public struct RenderTransform: Hashable, Sendable {
     public var a: Double
     public var b: Double
     public var c: Double

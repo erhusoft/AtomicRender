@@ -12,7 +12,7 @@ Disponible: curvas cuadráticas y cúbicas reales, rellenos y trazos, degradados
 
 AtomicCore convierte sus listas ya evaluadas mediante `DisplayList.renderDisplayList()`. AtomicUI utiliza este ejecutor en el hosting de macOS. Los callbacks de eventos, lifecycle y los ámbitos de animación permanecen en AtomicCore.
 
-Pendiente: ejecutores Windows/Linux, cachés entre fotogramas, máscaras de imagen generales, modos de mezcla adicionales, blur y filtros generales, shaders y gestión avanzada de GPU. La ruta Windows existente de AtomicUI conserva su backend anterior.
+Pendiente: ejecutores Windows/Linux, cachés entre fotogramas, máscaras de imagen generales, modos de mezcla adicionales y gestión avanzada de GPU. La ruta Windows existente de AtomicUI conserva su backend anterior.
 
 ## Compilación y pruebas
 
@@ -42,7 +42,7 @@ Las imágenes admiten datos codificados, URL de archivo, nombre con ruta de bund
 - **Contrato de dibujo:** definir comandos visuales independientes del árbol de vistas, con geometría, estilos, recursos y estado suficientes para reproducir una escena.
 - **Ejecución de listas:** reproducir comandos de formas, imágenes y texto, con transformaciones, clips y una pila de estado.
 - **Composición:** administrar capas y superficies fuera de pantalla, máscaras, opacidad de grupo y modos de mezcla.
-- **Efectos:** ejecutar sombras, desenfoques y filtros de color; incorporar shaders personalizados en una etapa posterior.
+- **Efectos:** ejecutar sombras, desenfoques y filtros de color, umbrales de opacidad y shaders de la app (`RenderShader`, funciones `[[ stitchable ]]` de Metal; en macOS las ejecuta `ShaderRunner`).
 - **Recursos:** gestionar superficies, texturas y cachés, su reutilización y su ciclo de vida.
 - **Fotogramas:** dibujar el estado visual recibido y coordinar su entrega a la superficie de presentación proporcionada por la integración de plataforma.
 - **Diagnóstico:** permitir renderizado fuera de pantalla, capturas y métricas para comprobar resultados y rendimiento.
@@ -99,7 +99,7 @@ El contrato y el ejecutor macOS están implementados en Swift. Los adaptadores C
 2. Conectar AtomicCore con un renderer básico: formas, texto, imágenes, transformaciones y clips.
 3. Añadir composición de capas, opacidad de grupo, máscaras, mezclas, sombras y filtros.
 4. Integrar los fotogramas animados, la reutilización de recursos y la presentación por plataforma.
-5. Incorporar shaders y efectos avanzados según las necesidades de AtomicUI.
+5. Incorporar shaders y efectos avanzados según las necesidades de AtomicUI (en macOS, hecho).
 
 Las implementaciones deberán validarse de extremo a extremo, desde los comandos hasta los píxeles. Se comprobarán especialmente capas anidadas, elementos solapados, clips, sombras, escalas de pantalla y animaciones interrumpidas.
 

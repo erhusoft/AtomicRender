@@ -39,6 +39,7 @@ import ImageIO
         case colorMatrix(RenderColorMatrix)
         case mask(CGImage)
         case projection(RenderProjection, origin: CGPoint)
+        case filter(RenderFilter, bounds: CGRect)
     }
 
     /// A group being drawn apart: the context to return to, and where the result goes in its device pixels.
@@ -56,12 +57,12 @@ import ImageIO
             switch command {
             case .save: validation.append(.state)
             case .beginLayer, .beginBlend: validation.append(.layer)
-            case .beginBlur, .beginColorMatrix: validation.append(.blur)
+            case .beginBlur, .beginColorMatrix, .beginFilter: validation.append(.blur)
             case .beginMask: validation.append(.mask)
             case .beginProjection: validation.append(.projection)
             case .restore: guard validation.popLast() == .state else { throw RenderError.unbalancedState }
             case .endLayer: guard validation.popLast() == .layer else { throw RenderError.unbalancedState }
-            case .endBlur, .endColorMatrix: guard validation.popLast() == .blur else { throw RenderError.unbalancedState }
+            case .endBlur, .endColorMatrix, .endFilter: guard validation.popLast() == .blur else { throw RenderError.unbalancedState }
             case .endMask: guard validation.popLast() == .mask else { throw RenderError.unbalancedState }
             case .endProjection: guard validation.popLast() == .projection else { throw RenderError.unbalancedState }
             default: break
@@ -137,7 +138,7 @@ import ImageIO
                 for clip in crossed { context.apply(clip) }
             case .save:
                 outer.append((clips, nil, reachesAll, isPlain))
-            case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix:
+            case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix, .beginFilter:
                 // What is inside is drawn as one, and may end up elsewhere: the clips are for the whole of it.
                 outer.append((clips, clips.isEmpty ? nil : context, reachesAll, isPlain))
                 isPlain = true
@@ -148,7 +149,7 @@ import ImageIO
             case .transform:
                 for clip in clips { context.apply(clip) }
                 clips = []
-            case .clip, .clipAliased, .clipToMask, .opacity, .blend, .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix:
+            case .clip, .clipAliased, .clipToMask, .opacity, .blend, .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter:
                 break
             }
             switch command {
@@ -333,14 +334,20 @@ import ImageIO
                 blurs.append(frame)
                 scopes.append((.blur, context))
                 context = frame.offscreen
-            case .endBlur, .endColorMatrix, .endMask, .endProjection:
+            case let .beginFilter(filter, bounds):
+                reachesAll = false
+                let frame = try beginFilter(filter, bounds: bounds, in: context)
+                blurs.append(frame)
+                scopes.append((.blur, context))
+                context = frame.offscreen
+            case .endBlur, .endColorMatrix, .endMask, .endProjection, .endFilter:
                 let frame = blurs.removeLast()
                 scopes.removeLast()
                 context = frame.parent
                 endOffscreen(frame)
             }
             switch command {
-            case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix:
+            case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter:
                 let around = outer.removeLast()
                 around.context?.restoreGState()
                 clips = around.clips
@@ -441,6 +448,18 @@ import ImageIO
         return try beginOffscreen(.blur(radius: pixels), spread: ceil(pixels * 3), bounds: bounds, in: context)
     }
 
+    /// Opens an offscreen bitmap with room for what the filter takes from around and an empty edge.
+    private func beginFilter(_ filter: RenderFilter, bounds: RenderRect, in context: CGContext) throws -> BlurFrame {
+        let ctm = context.ctm, scale = max(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d))
+        var bounds = bounds
+        if case let .shadow(_, _, options) = filter, options.contains(.inverted) {
+            // It is seen everywhere.
+            let all = context.boundingBoxOfClipPath
+            bounds = RenderRect(x: all.minX, y: all.minY, width: all.width, height: all.height)
+        }
+        return try beginOffscreen(.filter(filter, bounds: bounds.cgRect), spread: ceil(filter.reach * scale) + 1, bounds: bounds, in: context)
+    }
+
     private func beginMask(_ mask: RenderDisplayList, bounds: RenderRect, in parent: CGContext) throws -> BlurFrame {
         let device = deviceBounds(bounds, spread: 0, in: parent, clipsInput: true)
         let stencil = try bitmap(device)
@@ -536,6 +555,8 @@ import ImageIO
             ])
         case .mask:
             filter = nil
+        case let .filter(change, bounds):
+            return end(change, over: bounds, of: frame, input: input)
         case let .projection(projection, origin):
             guard let output = project(input, from: frame.device, using: projection, origin: origin, in: frame.parent)
             else { return }
@@ -556,6 +577,121 @@ import ImageIO
         parent.concatenate(parent.ctm.inverted())
         parent.draw(result, in: destination)
         parent.restoreGState()
+    }
+
+    /// Draws in the parent what `filter` makes of a group.
+    private func end(_ filter: RenderFilter, over bounds: CGRect, of frame: BlurFrame, input: CIImage) {
+        let parent = frame.parent, space = effectColorSpace
+        func put(_ image: CGImage, in area: CGRect, of context: CGContext, blend: CGBlendMode? = nil) {
+            context.saveGState()
+            context.concatenate(context.ctm.inverted())
+            if let blend { context.setBlendMode(blend) }
+            context.draw(image, in: area)
+            context.restoreGState()
+        }
+        func run(_ use: ShaderRunner.Use, _ shader: RenderShader) -> CGImage? {
+            ShaderRunner.shared?.run(shader, as: use, on: frame.offscreen, over: frame.device, transform: parent.ctm, space: space, images: image)
+        }
+        /// Draws only where the group is, or as far around as it reaches.
+        func putInside(_ image: CGImage, reach: RenderPoint) {
+            parent.saveGState()
+            parent.clip(to: bounds.insetBy(dx: -abs(reach.x), dy: -abs(reach.y)))
+            put(image, in: frame.device, of: parent)
+            parent.restoreGState()
+        }
+        switch filter {
+        case let .color(shader):
+            // Without the function the colors stay as they are.
+            if let result = run(.color, shader) { putInside(result, reach: RenderPoint(x: 0, y: 0)) }
+            else if let drawn = frame.offscreen.makeImage() { put(drawn, in: frame.device, of: parent) }
+        case let .distortion(shader, reach):
+            if let result = run(.distortion, shader) { putInside(result, reach: reach) }
+        case let .layer(shader, reach):
+            if let result = run(.layer, shader) { putInside(result, reach: reach) }
+        case let .alphaThreshold(min, max, color):
+            Self.threshold(frame.offscreen, from: min, to: max, color: color.components(in: space))
+            if let result = frame.offscreen.makeImage() { put(result, in: frame.device, of: parent) }
+        case let .shadow(shadow, blend, options):
+            let ctm = parent.ctm, color = shadow.color.components(in: space)
+            let isInverted = options.contains(.inverted)
+            func vector(_ alpha: Double) -> CIVector { CIVector(x: 0, y: 0, z: 0, w: alpha) }
+            var cast = input.applyingFilter("CIColorMatrix", parameters: [
+                "inputRVector": vector(0), "inputGVector": vector(0), "inputBVector": vector(0),
+                "inputAVector": vector(isInverted ? -color[3] : color[3]),
+                "inputBiasVector": CIVector(x: color[0], y: color[1], z: color[2], w: isInverted ? color[3] : 0),
+            ])
+            if isInverted { cast = cast.cropped(to: input.extent).clampedToExtent() }
+            let blur = shadow.blur / 2 * max(hypot(ctm.a, ctm.b), hypot(ctm.c, ctm.d))
+            if blur > 0 { cast = cast.applyingFilter("CIGaussianBlur", parameters: [kCIInputRadiusKey: blur]) }
+            let offset = shadow.offset
+            cast = cast.transformed(by: CGAffineTransform(translationX: offset.x * ctm.a + offset.y * ctm.c, y: offset.x * ctm.b + offset.y * ctm.d))
+            guard let drawn = frame.offscreen.makeImage(),
+                  let under = valueContext.createCGImage(cast.cropped(to: input.extent), from: input.extent, format: .RGBA8, colorSpace: space)
+            else { return }
+            guard !options.contains(.only), let both = try? bitmap(frame.device) else { return put(under, in: frame.device, of: parent) }
+            let area = CGRect(origin: .zero, size: frame.device.size)
+            if options.contains(.above) {
+                both.draw(drawn, in: area)
+                both.setBlendMode(blend.cgBlendMode)
+                both.draw(under, in: area)
+            } else {
+                both.draw(under, in: area)
+                both.draw(drawn, in: area)
+            }
+            if let result = both.makeImage() { put(result, in: frame.device, of: parent) }
+        }
+    }
+
+    /// Gives `color` to the pixels of `bitmap` that are as opaque as from `low` to `high`, and none to the others.
+    private static func threshold(_ bitmap: CGContext, from low: Double, to high: Double, color: [Double]) {
+        guard let data = bitmap.data else { return }
+        let pixels = data.assumingMemoryBound(to: UInt32.self), width = bitmap.width, row = bitmap.bytesPerRow / 4
+        let parts = [color[0] * color[3], color[1] * color[3], color[2] * color[3], color[3]].map { UInt32((min(max($0, 0), 1) * 255).rounded()) }
+        let painted = parts[0] | parts[1] << 8 | parts[2] << 16 | parts[3] << 24
+        /// How much of a pixel whose opacity goes on like this is on that side of `limit`: its edge is as smooth as another.
+        func part(_ distance: Float, _ change: Float) -> Float { change > 0 ? min(max(distance / change + 0.5, 0), 1) : distance >= 0 ? 1 : 0 }
+        let first = Float(low * 255), last = Float(high * 255), height = bitmap.height
+        var opacities = [Float](repeating: 0, count: width * 2)
+        // The change is that of each square of four pixels.
+        for top in stride(from: 0, to: height, by: 2) {
+            let lines = [pixels + top * row, pixels + min(top + 1, height - 1) * row]
+            for x in 0..<width {
+                opacities[x] = Float(lines[0][x] >> 24)
+                opacities[width + x] = Float(lines[1][x] >> 24)
+            }
+            for line in 0..<min(2, height - top) {
+                for x in 0..<width {
+                    let alpha = opacities[line * width + x], left = x & ~1, right = min(left + 1, width - 1)
+                    let across = abs(opacities[line * width + right] - opacities[line * width + left])
+                    let change = across + abs(opacities[width + x] - opacities[x])
+                    let shown = min(part(alpha - first, change), last >= 255 ? 1 : part(last - alpha, change))
+                    if shown <= 0 { lines[line][x] = 0; continue }
+                    if shown >= 1 { lines[line][x] = painted; continue }
+                    let factor = UInt32(shown * 256)
+                    lines[line][x] = (((painted & 0xff00ff) * factor) >> 8) & 0xff00ff | (((painted >> 8) & 0xff00ff) * factor) & 0xff00ff00
+                }
+            }
+        }
+    }
+
+    /// Fills the clip with the colors of `shader`.
+    private func draw(_ shader: RenderShader, in context: CGContext) {
+        let ctm = context.ctm, device = context.boundingBoxOfClipPath.applying(ctm).integral
+        guard !device.isEmpty, let image = ShaderRunner.shared?.run(shader, as: .fill, on: nil, over: device, transform: ctm,
+                                                                    space: effectColorSpace, images: image) else { return }
+        context.saveGState()
+        context.concatenate(ctm.inverted())
+        context.draw(image, in: device)
+        context.restoreGState()
+    }
+
+    /// The pixels of an image that a shader takes.
+    private func image(_ list: RenderDisplayList, _ width: Double, _ height: Double, _ scale: Double) -> CGImage? {
+        if list.commands.count == 1, case let .image(image, _) = list.commands[0], case let .bitmap(bitmap) = image.source,
+           image.tint == nil, CFGetTypeID(bitmap.native) == CGImage.typeID {
+            return (bitmap.native as! CGImage)
+        }
+        return try? image(list, width: width, height: height, scale: scale)
     }
 
     private func project(_ image: CIImage, from box: CGRect, using projection: RenderProjection, origin: CGPoint,
@@ -635,6 +771,8 @@ import ImageIO
             context.drawRadialGradient(gradient, startCenter: center.cgPoint, startRadius: start,
                                        endCenter: center.cgPoint, endRadius: end,
                                        options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+        case let .shader(shader):
+            draw(shader, in: context)
         case let .conicGradient(stops, center, angle):
             guard angle.isFinite else { throw RenderError.invalidGradient }
             try drawConic(stops, center: center, angle: angle, in: context)

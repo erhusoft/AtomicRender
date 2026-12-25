@@ -324,7 +324,7 @@ private struct RenderPlace {
         switch command {
         case .fill, .stroke, .text, .glyphs, .control, .image, .opacity:
             break
-        case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix:
+        case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter:
             if let last = outer.popLast() { state = last }
         case let .transform(transform):
             state.transform = transform.concatenating(state.transform)
@@ -348,14 +348,28 @@ private struct RenderPlace {
         case let .beginBlur(radius, _):
             open()
             spread(radius * 3)
+        case let .beginFilter(filter, bounds):
+            open()
+            guard state.projected == nil else { break }
+            if case let .shadow(_, _, options) = filter, options.contains(.inverted) {
+                fill(.everywhere)
+            } else if filter.isBounded {
+                // A function may color all of it for anything that is inside.
+                fill(bounds.insetBy(-filter.reach).applying(state.transform))
+            } else {
+                spread(filter.reach)
+            }
         case let .beginProjection(projection, bounds):
             open()
-            if state.projected == nil {
-                state.projected = projection.area(of: bounds)?.applying(state.transform) ?? .everywhere
-                state.spreads.append(Spread(reach: 0, clip: state.clip))
-                state.clip = nil
-            }
+            if state.projected == nil { fill(projection.area(of: bounds)?.applying(state.transform) ?? .everywhere) }
         }
+    }
+
+    /// Takes all that follows as drawn over all of `area`.
+    private mutating func fill(_ area: RenderRect) {
+        state.projected = area
+        state.spreads.append(Spread(reach: 0, clip: state.clip))
+        state.clip = nil
     }
 
     private mutating func open() {
@@ -407,14 +421,14 @@ private struct RenderPlace {
 extension RenderCommand {
     var opensScope: Bool {
         switch self {
-        case .save, .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix: true
+        case .save, .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix, .beginFilter: true
         default: false
         }
     }
 
     var closesScope: Bool {
         switch self {
-        case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix: true
+        case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter: true
         default: false
         }
     }
@@ -432,9 +446,10 @@ extension RenderCommand {
     var isIndivisible: Bool {
         switch self {
         case let .beginLayer(_, shadow, _): shadow != nil
-        case .beginBlur, .beginProjection: true
+        case .beginBlur, .beginFilter, .beginProjection: true
         case .fill(_, .conicGradient, _), .stroke(_, .conicGradient, _): true
-        case let .text(text, _): text.gradient.map { if case .conicGradient = $0.paint { true } else { false } } ?? false
+        case .fill(_, .shader, _), .stroke(_, .shader, _): true
+        case let .text(text, _): text.gradient.map { switch $0.paint { case .conicGradient, .shader: true; default: false } } ?? false
         default: false
         }
     }
