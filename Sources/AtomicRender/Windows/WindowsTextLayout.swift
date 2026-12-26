@@ -171,15 +171,19 @@ final class WindowsTextLayout: @unchecked Sendable {
         return found
     }
 
+    private static let systemTextFamily: String = isInstalled("Segoe UI Variable Text") ? "Segoe UI Variable Text" : "Segoe UI"
+    private static let systemDisplayFamily: String = isInstalled("Segoe UI Variable Display") ? "Segoe UI Variable Display" : "Segoe UI"
+    private static let systemMonoFamily: String = isInstalled("Cascadia Mono") ? "Cascadia Mono" : (isInstalled("Consolas") ? "Consolas" : "Segoe UI")
+    private static let systemSerifFamily: String = isInstalled("Georgia") ? "Georgia" : (isInstalled("Times New Roman") ? "Times New Roman" : "Segoe UI")
+
     /// The family of `text`, and whether it stands in for a font of the system.
     static func family(of text: RenderText) -> (name: String, isSystem: Bool) {
         if let name = text.fontName, !["Segoe UI Variable", "Menlo", "Times New Roman"].contains(name), isInstalled(name) { return (name, false) }
-        func first(_ names: String...) -> String { names.first(where: isInstalled) ?? "Segoe UI" }
         switch text.design {
-        case .monospaced: return (first("Cascadia Mono", "Consolas"), true)
-        case .serif: return (first("Georgia", "Times New Roman"), true)
+        case .monospaced: return (systemMonoFamily, true)
+        case .serif: return (systemSerifFamily, true)
         case .default, .rounded:
-            return (text.fontSize < 20 ? first("Segoe UI Variable Text") : first("Segoe UI Variable Display"), true)
+            return (text.fontSize < 20 ? systemTextFamily : systemDisplayFamily, true)
         }
     }
 
@@ -327,7 +331,7 @@ final class WindowsTextLayout: @unchecked Sendable {
             made = make(text, width: width)
         }
         lock.lock()
-        if cache.count >= 1024 { cache.removeAll(keepingCapacity: true) }
+        if cache.count >= 4096 { cache.removeAll(keepingCapacity: true) }
         cache[key] = made
         lock.unlock()
         return made
@@ -441,7 +445,7 @@ public final class WindowsTextMeasures: @unchecked Sendable {
         if let known { return known }
         let made = WindowsTextMeasures(text)
         cacheLock.lock()
-        if cache.count >= 2048 { cache.removeAll(keepingCapacity: true) }
+        if cache.count >= 16384 { cache.removeAll(keepingCapacity: true) }
         cache[text] = made
         cacheLock.unlock()
         return made
