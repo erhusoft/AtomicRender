@@ -112,6 +112,8 @@ public struct RenderText: Hashable, Sendable {
     public var truncation: Truncation = .tail
     /// Digits all take the same width.
     public var monospacedDigit = false
+    /// BCP-47 language tag from `typesettingLanguage`, when explicitly set.
+    public var language: String? = nil
     /// How small the text may become, as a fraction of `fontSize`, to fit its width before it is truncated.
     public var minimumScaleFactor: Double = 1
     /// Whether the characters may come a little closer to fit before the text shrinks or is truncated.

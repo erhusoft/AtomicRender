@@ -161,6 +161,9 @@ struct RenderTextLayout {
         if usesContextColor { attributes[NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)] = true }
         if text.isUnderlined { Self.underline(&attributes, text.underlineStyle) }
         if text.kerning != 0 { attributes[NSAttributedString.Key(kCTKernAttributeName as String)] = text.kerning }
+        if let language = text.language, !language.isEmpty {
+            attributes[NSAttributedString.Key(kCTLanguageAttributeName as String)] = language
+        }
         // With a gradient the parts are drawn one by one, in the color of the context.
         let fromContext = NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String)
         let hasGradients = !usesContextColor && (text.gradient != nil || text.runs.contains { $0.gradient != nil })

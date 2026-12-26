@@ -44,6 +44,9 @@ final class WindowsTextLayout: @unchecked Sendable {
         let font = Self.font(for: text)
         native = DWTextLayout(text.string, font: font, width: width.map { max(1, $0) + 0.1 }, alignment: Self.alignment(of: text))
             ?? DWTextLayout("", font: DWTextFont(family: "Segoe UI", size: 13))!
+        if let language = text.language, !language.isEmpty {
+            native.setLocale(language, from: 0, length: native.length)
+        }
         var lines = text
         if let size = text.lineFontSize { lines.fontSize = size }
         var all = Self.lineMetrics(of: lines)
