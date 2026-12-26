@@ -1274,7 +1274,7 @@ import ImageIO
     }
 
     /// So many texts.
-    private static let textLayoutCache = DrawingCache<TextLayoutCacheKey, CachedTextLayout>(limit: 1024)
+    private static let textLayoutCache = DrawingCache<TextLayoutCacheKey, CachedTextLayout>(limit: 4096)
 
     /// The lines of `text` as they are drawn in `rect`.
     private func layout(for text: RenderText, in rect: RenderRect) -> CachedTextLayout {
@@ -1366,6 +1366,7 @@ import ImageIO
     }
 
     private static let symbolImageCache = DrawingCache<SymbolCacheKey, CGImage>(limit: 16 << 20)
+    private static let decodedImageCache = DrawingCache<RenderImage.Source, CGImage>(limit: 32 << 20)
 
     private struct OutlineKey: Hashable {
         let model: SymbolModel.Key
@@ -1465,9 +1466,15 @@ import ImageIO
         let weight = image.symbolWeight
         switch image.source {
         case let .encoded(data):
-            return CGImageSourceCreateWithData(data as CFData, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            if let cached = Self.decodedImageCache[image.source] { return cached }
+            guard let decoded = CGImageSourceCreateWithData(data as CFData, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) else { return nil }
+            Self.decodedImageCache.keep(decoded, for: image.source, cost: max(1, decoded.bytesPerRow * decoded.height))
+            return decoded
         case let .file(url):
-            return CGImageSourceCreateWithURL(url as CFURL, nil).flatMap { CGImageSourceCreateImageAtIndex($0, 0, nil) }
+            if let cached = Self.decodedImageCache[image.source] { return cached }
+            guard let decoded = CGImageSourceCreateWithURL(url as CFURL, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) else { return nil }
+            Self.decodedImageCache.keep(decoded, for: image.source, cost: max(1, decoded.bytesPerRow * decoded.height))
+            return decoded
         case let .bitmap(bitmap):
             return CFGetTypeID(bitmap.native) == CGImage.typeID ? unsafeDowncast(bitmap.native, to: CGImage.self) : nil
         case let .named(name, bundlePath):

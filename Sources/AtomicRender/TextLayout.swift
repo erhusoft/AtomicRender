@@ -1083,16 +1083,18 @@ public final class RenderTextMeasures: @unchecked Sendable {
     nonisolated(unsafe) private static var cache: [RenderText: RenderTextMeasures] = [:]
 
     public static func of(_ text: RenderText) -> RenderTextMeasures {
+        var key = text
+        key.color = .black
         cacheLock.lock()
-        if let known = cache[text] {
+        if let known = cache[key] {
             cacheLock.unlock()
             return known
         }
         cacheLock.unlock()
-        let made = RenderTextMeasures(text)
+        let made = RenderTextMeasures(key)
         cacheLock.lock()
-        if cache.count >= 1024 { cache.removeAll(keepingCapacity: true) }
-        cache[text] = made
+        if cache.count >= 8192 { cache.removeAll(keepingCapacity: true) }
+        cache[key] = made
         cacheLock.unlock()
         return made
     }
