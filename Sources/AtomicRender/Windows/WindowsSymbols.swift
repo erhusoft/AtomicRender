@@ -52,7 +52,7 @@ public enum WindowsSymbols {
         "heart": 0xEB51, "heart.fill": 0xEB52, "house": 0xE80F, "house.fill": 0xEA8A, "magnifyingglass": 0xE721, "paintpalette": 0xE790,
         "paintpalette.fill": 0xE790, "star": 0xE734, "star.fill": 0xE735, "star.leadinghalf.filled": 0xE7C6, "trash": 0xE74D, "trash.fill": 0xE74D,
         "bell": 0xEA8F, "bell.fill": 0xEA8F, "calendar": 0xE787, "camera": 0xE722, "camera.fill": 0xE722, "photo": 0xE91B, "photo.fill": 0xE91B,
-        "photo.on.rectangle": 0xE8B9, "play": 0xE768, "play.fill": 0xF5B0, "pause": 0xE769, "pause.fill": 0xF8AE, "stop": 0xE71A, "stop.fill": 0xE71A,
+        "photo.on.rectangle": 0xE8B9, "photo.on.rectangle.angled": 0xE8B9, "play": 0xE768, "play.fill": 0xF5B0, "pause": 0xE769, "pause.fill": 0xF8AE, "stop": 0xE71A, "stop.fill": 0xE71A,
         "backward.fill": 0xEB9E, "forward.fill": 0xEB9D, "backward.end.fill": 0xF8AC, "forward.end.fill": 0xF8AD, "shuffle": 0xE8B1, "repeat": 0xE8EE,
         "link": 0xE71B, "paperclip": 0xE723, "printer": 0xE749, "bookmark": 0xE8A4, "bookmark.fill": 0xE8A4, "tag": 0xE8EC, "tag.fill": 0xE8EC,
         "flag": 0xE7C1, "flag.fill": 0xEB4B, "pin": 0xE718, "pin.fill": 0xE841, "wifi": 0xE701, "bolt": 0xE945, "bolt.fill": 0xE945,
@@ -65,7 +65,7 @@ public enum WindowsSymbols {
         "bubble.left": 0xE8BD, "power": 0xE7E8, "shield": 0xEA18, "key": 0xE8D7, "key.fill": 0xE8D7, "ladybug": 0xEBE8, "crop": 0xE7A8,
         "chart.bar.doc.horizontal": 0xE9F9, "externaldrive": 0xEDA2, "server.rack": 0xE968, "network": 0xE968, "qrcode": 0xED14,
         "newspaper": 0xE900, "graduationcap": 0xE7BE, "briefcase": 0xE821, "flame": 0xECAD, "drop": 0xEB42, "drop.fill": 0xEB42,
-        "face.smiling": 0xE76E, "gift": 0xE8F1, "wand.and.rays": 0xE771, "cube": 0xF158, "square.stack.3d.up": 0xE81E,
+        "face.smiling": 0xE76E, "gift": 0xE8F1, "wand.and.rays": 0xE771, "cube": 0xF158, "square.stack.3d.up": 0xE81E, "square.3.layers.3d": 0xE81E,
     ]
 }
 
@@ -176,9 +176,20 @@ extension WindowsRenderer {
         case "rectangle.split.3x1":
             outline(.roundedRect(area(0.03, 0.14, 0.94, 0.72), radius: side * 0.14))
             for x in [0.35, 0.65] { line((x, 0.16), (x, 0.84), scale: 0.8) }
-        case "menubar.rectangle", "macwindow":
+        case "menubar.rectangle", "macwindow", "menu.rectangle":
             outline(.roundedRect(area(0.03, 0.14, 0.94, 0.72), radius: side * 0.14))
             line((0.05, 0.34), (0.95, 0.34), scale: 0.8)
+        case "tablecells":
+            outline(.roundedRect(area(0.05, 0.14, 0.9, 0.72), radius: side * 0.14))
+            for y in [0.38, 0.62] { line((0.07, y), (0.93, y), scale: 0.75) }
+            for x in [0.35, 0.65] { line((x, 0.16), (x, 0.84), scale: 0.75) }
+        case "scribble":
+            let path = RenderPath(elements: [
+                .move(at(0.12, 0.74)),
+                .cubic(control1: at(0.28, 0.22), control2: at(0.46, 0.22), end: at(0.46, 0.52)),
+                .cubic(control1: at(0.46, 0.78), control2: at(0.68, 0.78), end: at(0.88, 0.28)),
+            ])
+            stroke(path, .color(color), RenderStroke(width: thickness * 1.05, lineCap: .round, lineJoin: .round))
         case "square.stack":
             outline(.roundedRect(area(0.11, 0.34, 0.78, 0.6), radius: side * 0.12))
             line((0.2, 0.2), (0.8, 0.2), scale: 0.8)
