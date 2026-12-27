@@ -80,55 +80,69 @@ struct DrawingRaster {
         items.append(item)
     }
 
+    @inline(__always)
+    private static func addEdge(to point: RenderPoint, last: inout RenderPoint, item: inout Item, coordinates: inout [Float]) {
+        let x = Float(point.x), y = Float(point.y)
+        let lx = Float(last.x), ly = Float(last.y)
+        coordinates.append(lx); coordinates.append(ly); coordinates.append(x); coordinates.append(y)
+        if x < item.left { item.left = x }
+        if lx < item.left { item.left = lx }
+        if x > item.right { item.right = x }
+        if lx > item.right { item.right = lx }
+        if y < item.top { item.top = y }
+        if ly < item.top { item.top = ly }
+        if y > item.bottom { item.bottom = y }
+        if ly > item.bottom { item.bottom = ly }
+        item.count += 1
+        last = point
+    }
+
     /// Adds what is inside of a path, with each of its points where `place` tells.
     mutating func addShape(_ elements: [RenderPath.Element], rule: RenderFillRule, color: RasterColor, place: (RenderPoint) -> RenderPoint) {
         let first = coordinates.count
         var start = RenderPoint(x: 0, y: 0), last = start
         var item = Item(kind: rule == .evenOdd ? .alternateShape : .shape, first: first, count: 0, color: color,
                         left: .infinity, top: .infinity, right: -.infinity, bottom: -.infinity)
-        func edge(to point: RenderPoint, _ coordinates: inout [Float]) {
-            let x = Float(point.x), y = Float(point.y)
-            coordinates.append(Float(last.x)); coordinates.append(Float(last.y)); coordinates.append(x); coordinates.append(y)
-            item.left = min(item.left, x, Float(last.x)); item.right = max(item.right, x, Float(last.x))
-            item.top = min(item.top, y, Float(last.y)); item.bottom = max(item.bottom, y, Float(last.y))
-            item.count += 1
-            last = point
-        }
         /// How many lines are as good as a curve that bends by `bend`.
+        @inline(__always)
         func pieces(_ bend: Double) -> Int { bend.isFinite ? min(200, max(1, Int((bend * 12).squareRoot().rounded(.up)))) : 1 }
+        @inline(__always)
         func distance(_ a: RenderPoint, _ b: RenderPoint, _ c: RenderPoint) -> Double {
             hypot(a.x - 2 * b.x + c.x, a.y - 2 * b.y + c.y)
         }
         for element in elements {
             switch element {
             case let .move(point):
-                if last != start { edge(to: start, &coordinates) }
+                if last != start { Self.addEdge(to: start, last: &last, item: &item, coordinates: &coordinates) }
                 start = place(point)
                 last = start
             case let .line(point):
-                edge(to: place(point), &coordinates)
+                Self.addEdge(to: place(point), last: &last, item: &item, coordinates: &coordinates)
             case let .quad(control, end):
                 let from = last, control = place(control), end = place(end), count = pieces(distance(from, control, end) / 3)
                 for step in 1..<max(2, count) where step < count {
                     let t = Double(step) / Double(count), u = 1 - t
-                    edge(to: RenderPoint(x: u * u * from.x + 2 * u * t * control.x + t * t * end.x,
-                                         y: u * u * from.y + 2 * u * t * control.y + t * t * end.y), &coordinates)
+                    Self.addEdge(to: RenderPoint(x: u * u * from.x + 2 * u * t * control.x + t * t * end.x,
+                                                 y: u * u * from.y + 2 * u * t * control.y + t * t * end.y),
+                                 last: &last, item: &item, coordinates: &coordinates)
                 }
-                edge(to: end, &coordinates)
+                Self.addEdge(to: end, last: &last, item: &item, coordinates: &coordinates)
             case let .cubic(control1, control2, end):
                 let from = last, a = place(control1), b = place(control2), end = place(end)
                 let count = pieces(max(distance(from, a, b), distance(a, b, end)))
                 for step in 1..<max(2, count) where step < count {
                     let t = Double(step) / Double(count), u = 1 - t
                     let (p, q, r, s) = (u * u * u, 3 * u * u * t, 3 * u * t * t, t * t * t)
-                    edge(to: RenderPoint(x: p * from.x + q * a.x + r * b.x + s * end.x, y: p * from.y + q * a.y + r * b.y + s * end.y), &coordinates)
+                    Self.addEdge(to: RenderPoint(x: p * from.x + q * a.x + r * b.x + s * end.x,
+                                                 y: p * from.y + q * a.y + r * b.y + s * end.y),
+                                 last: &last, item: &item, coordinates: &coordinates)
                 }
-                edge(to: end, &coordinates)
+                Self.addEdge(to: end, last: &last, item: &item, coordinates: &coordinates)
             case .close:
-                if last != start { edge(to: start, &coordinates) }
+                if last != start { Self.addEdge(to: start, last: &last, item: &item, coordinates: &coordinates) }
             }
         }
-        if last != start { edge(to: start, &coordinates) }
+        if last != start { Self.addEdge(to: start, last: &last, item: &item, coordinates: &coordinates) }
         guard item.count > 0, item.left.isFinite, item.top.isFinite, item.right.isFinite, item.bottom.isFinite else {
             coordinates.removeSubrange(first...)
             return
