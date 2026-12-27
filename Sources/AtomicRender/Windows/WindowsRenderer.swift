@@ -50,6 +50,8 @@ enum WindowsImages {
     private let imageResolver: ImageResolver?
     private var shown: RenderDisplayList?
     private var shownBounds = RenderRect(x: 0, y: 0, width: 0, height: 0), shownScale = 0.0
+    private var cachedChanges: (base: UnsafeRawPointer?, count: Int, bounds: RenderRect, scale: Double, areas: [RenderRect])?
+    private var currentPixelClip = RenderRect(x: 0, y: 0, width: 0, height: 0)
     /// Where the last frame was drawn again.
     public private(set) var paintedAreas: [RenderRect] = []
 
@@ -65,11 +67,21 @@ enum WindowsImages {
         WindowsImages.image(for: source).map { ($0.width, $0.height) }
     }
 
+    private static func listIdentity(_ list: RenderDisplayList) -> (UnsafeRawPointer?, Int) {
+        (list.commands.withUnsafeBufferPointer { UnsafeRawPointer($0.baseAddress) }, list.commands.count)
+    }
+
     /// Whether `list` looks just as the last frame drawn.
     public func isShowing(_ list: RenderDisplayList, width: Double, height: Double, scale: Double) -> Bool {
         let bounds = RenderRect(x: 0, y: 0, width: width, height: height)
-        guard let shown, shownBounds == bounds, shownScale == scale else { return false }
-        return list.changes(from: shown, in: bounds, pixelScale: scale, extent: WindowsTextLayout.extent(of:in:)).isEmpty
+        guard let shown, shownBounds == bounds, shownScale == scale else {
+            cachedChanges = nil
+            return false
+        }
+        let areas = list.changes(from: shown, in: bounds, pixelScale: scale, extent: WindowsTextLayout.extent(of:in:))
+        let id = Self.listIdentity(list)
+        cachedChanges = (id.0, id.1, bounds, scale, areas)
+        return areas.isEmpty
     }
 
     /// Draws `list` in an ID2D1RenderTarget, from `corner`. Only what changed since the last time is drawn again.
@@ -77,20 +89,38 @@ enum WindowsImages {
     public func render(_ list: RenderDisplayList, in target: UnsafeMutableRawPointer, at corner: RenderPoint, width: Double, height: Double,
                        scale: Double) throws -> Bool {
         let bounds = RenderRect(x: 0, y: 0, width: width, height: height)
+        let pixelWidth = Int(max(0, (width * scale).rounded(.up)))
+        let pixelHeight = Int(max(0, (height * scale).rounded(.up)))
         var keeps = false
-        guard D2DCanvasBegin(canvas, target, UInt32(max(0, (width * scale).rounded(.up))), UInt32(max(0, (height * scale).rounded(.up))), scale, &keeps) else {
+        guard D2DCanvasBegin(canvas, target, UInt32(pixelWidth), UInt32(pixelHeight), scale, &keeps) else {
             shown = nil
+            cachedChanges = nil
             return width <= 0 || height <= 0
         }
         let extent: RenderTextExtent = WindowsTextLayout.extent(of:in:)
         var areas = [bounds]
-        if keeps, let shown { areas = list.changes(from: shown, in: bounds, pixelScale: scale, extent: extent) }
+        if keeps, let shown {
+            let id = Self.listIdentity(list)
+            if let cached = cachedChanges, cached.base == id.0, cached.count == id.1,
+               cached.bounds == bounds, cached.scale == scale, shownBounds == bounds, shownScale == scale {
+                areas = cached.areas
+            } else {
+                areas = list.changes(from: shown, in: bounds, pixelScale: scale, extent: extent)
+            }
+        }
+        cachedChanges = nil
         paintedAreas = areas
         shown = nil
         var failure: (any Error)?
+        let skipPart = list.commands.count > 4000
         for area in areas {
+            let left = max(0.0, (area.x * scale).rounded(.down))
+            let top = max(0.0, (area.y * scale).rounded(.down))
+            let right = min(Double(pixelWidth), ((area.x + area.width) * scale).rounded(.up))
+            let bottom = min(Double(pixelHeight), ((area.y + area.height) * scale).rounded(.up))
+            currentPixelClip = RenderRect(x: left, y: top, width: max(0, right - left), height: max(0, bottom - top))
             D2DCanvasBeginArea(canvas, area.x, area.y, area.width, area.height)
-            do { try execute(areas == [bounds] ? list : list.part(in: area, extent: extent)) } catch { failure = error }
+            do { try execute(areas == [bounds] || skipPart ? list : list.part(in: area, extent: extent)) } catch { failure = error }
             D2DCanvasEndArea(canvas)
         }
         guard D2DCanvasEnd(canvas, corner.x, corner.y) else { return false }
@@ -103,8 +133,10 @@ enum WindowsImages {
     /// The pixels of `list` over nothing: blue, green, red and alpha, premultiplied.
     public func pixels(of list: RenderDisplayList, width: Int, height: Int, scale: Double = 1) throws -> [UInt8] {
         shown = nil
+        cachedChanges = nil
         guard width > 0, height > 0 else { throw RenderError.invalidBitmapSize }
         guard D2DCanvasBeginBitmap(canvas, UInt32(width), UInt32(height), scale) else { throw RenderError.bitmapCreationFailed }
+        currentPixelClip = RenderRect(x: 0, y: 0, width: Double(width), height: Double(height))
         var failure: (any Error)?
         do { try execute(list) } catch { failure = error }
         var pixels = [UInt8](repeating: 0, count: width * height * 4)
@@ -148,7 +180,29 @@ enum WindowsImages {
             scopes.append(scope)
             D2DCanvasBeginApart(canvas)
         }
-        for command in list.commands {
+        let commands = list.commands
+        var index = 0
+        while index < commands.count {
+            if currentPixelClip.width >= 1, currentPixelClip.height >= 1,
+               index + Self.rasterBatchThreshold <= commands.count,
+               Self.isPlainColorShape(commands[index]),
+               Self.isPlainColorShape(commands[index + Self.rasterBatchThreshold - 1]) {
+                var m = [Double](repeating: 0, count: 6)
+                D2DCanvasGetMatrix(canvas, &m)
+                let scale = hypot(m[0], m[1])
+                if scale > 0, abs(scale - hypot(m[2], m[3])) < 1e-6 * scale,
+                   abs(m[0] * m[2] + m[1] * m[3]) < 1e-6 * scale * scale {
+                    var end = index
+                    while end < commands.count, Self.isRasterizable(commands[end], scale: scale) { end += 1 }
+                    if end - index >= Self.rasterBatchThreshold,
+                       drawRasterizedRun(commands[index..<end], matrix: m, scale: scale) {
+                        index = end
+                        continue
+                    }
+                }
+            }
+            let command = commands[index]
+            index += 1
             switch command {
             case let .fill(path, paint, rule):
                 fill(path, paint, isEvenOdd: rule == .evenOdd)
@@ -232,6 +286,148 @@ enum WindowsImages {
         }
     }
 
+    // MARK: - Rasterized Batches
+
+    private static let rasterBatchThreshold = 128
+
+    @inline(__always)
+    private static func isPlainColorShape(_ command: RenderCommand) -> Bool {
+        switch command {
+        case .fill(_, .color, _), .stroke(_, .color, _): return true
+        default: return false
+        }
+    }
+
+    @inline(__always)
+    private static func thinStraightLine(_ path: RenderPath, _ style: RenderStroke, scale: Double) -> (RenderPoint, RenderPoint, (on: Double, off: Double)?)? {
+        guard style.width > 0, style.lineCap == .butt, style.width * scale <= DrawingRaster.thinnestShape, style.dashPhase >= 0 else { return nil }
+        let a: RenderPoint, b: RenderPoint
+        if case let .line(p0, p1) = path.primitive {
+            (a, b) = (p0, p1)
+        } else if path.primitive == nil {
+            let elems = path.elements
+            guard elems.count == 2, case let .move(p0) = elems[0], case let .line(p1) = elems[1] else { return nil }
+            (a, b) = (p0, p1)
+        } else {
+            return nil
+        }
+        switch style.dash.count {
+        case 0: return (a, b, nil)
+        case 1 where style.dash[0] > 0: return (a, b, (style.dash[0] * scale, style.dash[0] * scale))
+        case 2 where style.dash[0] > 0 && style.dash[1] > 0: return (a, b, (style.dash[0] * scale, style.dash[1] * scale))
+        default: return nil
+        }
+    }
+
+    @inline(__always)
+    private static func isRasterizable(_ command: RenderCommand, scale: Double) -> Bool {
+        switch command {
+        case .fill(_, .color, _): return true
+        case let .stroke(path, .color, style): return thinStraightLine(path, style, scale: scale) != nil
+        default: return false
+        }
+    }
+
+    /// Rasterizes a large contiguous run of plain fills and thin lines across CPU cores and blits it to Direct2D in one call.
+    private func drawRasterizedRun(_ commands: ArraySlice<RenderCommand>, matrix m: [Double], scale: Double) -> Bool {
+        let ma = m[0], mb = m[1], mc = m[2], md = m[3], mtx = m[4], mty = m[5]
+        let clipMinX = currentPixelClip.x
+        let clipMinY = currentPixelClip.y
+        let clipMaxX = currentPixelClip.x + currentPixelClip.width
+        let clipMaxY = currentPixelClip.y + currentPixelClip.height
+        var minX = Double.infinity, minY = Double.infinity, maxX = -Double.infinity, maxY = -Double.infinity
+        @inline(__always)
+        func include(_ px: Double, _ py: Double, pad: Double = 1) {
+            let x = ma * px + mc * py + mtx
+            let y = mb * px + md * py + mty
+            if x - pad < minX { minX = x - pad }
+            if x + pad > maxX { maxX = x + pad }
+            if y - pad < minY { minY = y - pad }
+            if y + pad > maxY { maxY = y + pad }
+        }
+        for command in commands {
+            switch command {
+            case let .fill(path, _, _):
+                if case let .ellipse(r) = path.primitive {
+                    include(r.x, r.y); include(r.x + r.width, r.y + r.height)
+                    include(r.x + r.width, r.y); include(r.x, r.y + r.height)
+                } else {
+                    for e in path.elements {
+                        switch e {
+                        case let .move(p), let .line(p): include(p.x, p.y)
+                        case let .quad(c, p): include(c.x, c.y); include(p.x, p.y)
+                        case let .cubic(c1, c2, p): include(c1.x, c1.y); include(c2.x, c2.y); include(p.x, p.y)
+                        case .close: break
+                        }
+                    }
+                }
+            case let .stroke(path, _, style):
+                let pad = style.width * scale * 0.5 + 1.5
+                if case let .line(a, b) = path.primitive {
+                    include(a.x, a.y, pad: pad); include(b.x, b.y, pad: pad)
+                } else {
+                    for e in path.elements {
+                        if case let .move(p) = e { include(p.x, p.y, pad: pad) }
+                        else if case let .line(p) = e { include(p.x, p.y, pad: pad) }
+                    }
+                }
+            default: break
+            }
+        }
+        guard minX.isFinite, minY.isFinite, maxX.isFinite, maxY.isFinite else { return true }
+        let ix0 = Int(max(clipMinX, minX.rounded(.down)))
+        let iy0 = Int(max(clipMinY, minY.rounded(.down)))
+        let ix1 = Int(min(clipMaxX, maxX.rounded(.up)))
+        let iy1 = Int(min(clipMaxY, maxY.rounded(.up)))
+        let width = ix1 - ix0, height = iy1 - iy0
+        guard width >= 1, height >= 1 else { return true }
+        guard width <= 16384, height <= 16384 else { return false }
+
+        let ox = Double(ix0), oy = Double(iy0)
+        @inline(__always)
+        func place(_ p: RenderPoint) -> RenderPoint {
+            RenderPoint(x: ma * p.x + mc * p.y + mtx - ox, y: mb * p.x + md * p.y + mty - oy)
+        }
+        var raster = DrawingRaster(width: width, height: height, expectedItems: commands.count)
+        var lastColor: RenderColor?
+        var lastRaw = RasterColor(red: 0, green: 0, blue: 0, alpha: 0)
+        @inline(__always)
+        func raw(_ c: RenderColor) -> RasterColor {
+            if let lastColor, lastColor == c { return lastRaw }
+            let made = RasterColor(red: c.red, green: c.green, blue: c.blue, alpha: c.alpha)
+            lastColor = c; lastRaw = made
+            return made
+        }
+        for command in commands {
+            switch command {
+            case let .fill(path, .color(color), rule):
+                let rc = raw(color)
+                if case let .ellipse(r) = path.primitive,
+                   r.width > 0, abs(r.width - r.height) < max(0.05, r.width * 0.01) {
+                    let center = place(RenderPoint(x: r.x + r.width * 0.5, y: r.y + r.height * 0.5))
+                    raster.addDisc(cx: center.x, cy: center.y, radius: r.width * 0.5 * scale, color: rc)
+                } else {
+                    raster.addShape(path.elements, rule: rule, color: rc, place: place)
+                }
+            case let .stroke(path, .color(color), style):
+                guard let (a, b, dash) = Self.thinStraightLine(path, style, scale: scale) else { return false }
+                raster.addLine(from: place(a), to: place(b), width: style.width * scale, dash: dash,
+                               phase: style.dashPhase * scale, color: raw(color))
+            default: break
+            }
+        }
+        guard !raster.isEmpty else { return true }
+        let byteCount = width * height * 4
+        guard let memory = RasterBufferPool.shared.acquire(byteCount: byteCount) else { return false }
+        defer { RasterBufferPool.shared.release(memory, byteCount: byteCount) }
+        let u32 = memory.bindMemory(to: UInt32.self, capacity: width * height)
+        raster.draw(into: u32)
+        u32.withMemoryRebound(to: UInt8.self, capacity: byteCount) { bytes in
+            D2DCanvasDrawRGBA(canvas, bytes, UInt32(width), UInt32(height), ox, oy)
+        }
+        return true
+    }
+
     // MARK: - Shapes
 
     private var verbs: [UInt8] = []
@@ -259,7 +455,26 @@ enum WindowsImages {
         }
     }
 
+    private func withStroke(_ style: RenderStroke, _ body: (inout D2DCanvasStroke) -> Void) {
+        style.dash.withUnsafeBufferPointer { dash in
+            var native = D2DCanvasStroke()
+            (native.width, native.miterLimit) = (style.width, style.miterLimit)
+            native.cap = switch style.lineCap { case .butt: 0; case .round: 1; case .square: 2 }
+            native.join = switch style.lineJoin { case .miter: 0; case .round: 1; case .bevel: 2 }
+            (native.dash, native.dashCount, native.dashPhase) = (dash.baseAddress, dash.count, style.dashPhase)
+            body(&native)
+        }
+    }
+
     func fill(_ path: RenderPath, _ paint: RenderPaint, isEvenOdd: Bool = false) {
+        if case let .ellipse(rect) = path.primitive {
+            guard rect.width > 0, rect.height > 0 else { return }
+            paint.withCanvas { paint in
+                D2DCanvasFillEllipse(canvas, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5,
+                                     rect.width * 0.5, rect.height * 0.5, &paint)
+            }
+            return
+        }
         guard !path.elements.isEmpty else { return }
         paint.withCanvas { paint in
             if let rect = path.plainRect { return D2DCanvasFillRect(canvas, rect.x, rect.y, rect.width, rect.height, &paint) }
@@ -268,14 +483,26 @@ enum WindowsImages {
     }
 
     func stroke(_ path: RenderPath, _ paint: RenderPaint, _ style: RenderStroke) {
-        guard !path.elements.isEmpty, style.width > 0 else { return }
+        guard style.width > 0 else { return }
+        if case let .line(a, b) = path.primitive {
+            paint.withCanvas { paint in
+                withStroke(style) { D2DCanvasDrawLine(canvas, a.x, a.y, b.x, b.y, &paint, &$0) }
+            }
+            return
+        }
+        if case let .ellipse(rect) = path.primitive {
+            guard rect.width > 0, rect.height > 0 else { return }
+            paint.withCanvas { paint in
+                withStroke(style) {
+                    D2DCanvasStrokeEllipse(canvas, rect.x + rect.width * 0.5, rect.y + rect.height * 0.5,
+                                           rect.width * 0.5, rect.height * 0.5, &paint, &$0)
+                }
+            }
+            return
+        }
+        guard !path.elements.isEmpty else { return }
         paint.withCanvas { paint in
-            style.dash.withUnsafeBufferPointer { dash in
-                var native = D2DCanvasStroke()
-                (native.width, native.miterLimit) = (style.width, style.miterLimit)
-                native.cap = switch style.lineCap { case .butt: 0; case .round: 1; case .square: 2 }
-                native.join = switch style.lineJoin { case .miter: 0; case .round: 1; case .bevel: 2 }
-                (native.dash, native.dashCount, native.dashPhase) = (dash.baseAddress, dash.count, style.dashPhase)
+            withStroke(style) { native in
                 with(path) { D2DCanvasStrokePath(canvas, &$0, &paint, &native) }
             }
         }
@@ -451,6 +678,7 @@ extension RenderPaint {
 private extension RenderPath {
     /// The rectangle it is, when it is one with its sides upright.
     var plainRect: RenderRect? {
+        guard primitive == nil else { return nil }
         guard elements.count == 5, case let .move(a) = elements[0], case let .line(b) = elements[1], case let .line(c) = elements[2],
               case let .line(d) = elements[3], case .close = elements[4],
               a.y == b.y, b.x == c.x, c.y == d.y, d.x == a.x, c.x >= a.x, c.y >= a.y else { return nil }

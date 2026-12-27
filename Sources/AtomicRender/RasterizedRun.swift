@@ -286,49 +286,4 @@ enum RasterizedRun {
         return elements
     }
 }
-
-/// Reuses recent raster backing buffers across frames to avoid per-frame `vm_allocate` / `madvise` churn on large canvases.
-private final class RasterBufferPool: @unchecked Sendable {
-    static let shared = RasterBufferPool()
-    private let lock = NSLock()
-    private var buffers: [(ptr: UnsafeMutableRawPointer, capacity: Int)] = []
-    private static let maxCached = 2
-    private static let maxBytes = 32 * 1024 * 1024
-
-    func acquire(byteCount: Int) -> UnsafeMutableRawPointer? {
-        guard byteCount > 0 else { return nil }
-        lock.lock()
-        var found: UnsafeMutableRawPointer?
-        if let idx = buffers.firstIndex(where: { $0.capacity >= byteCount && $0.capacity <= byteCount * 2 }) {
-            found = buffers.remove(at: idx).ptr
-        }
-        lock.unlock()
-        if let ptr = found {
-            memset(ptr, 0, byteCount)
-            return ptr
-        }
-        return calloc(1, byteCount)
-    }
-
-    func release(_ ptr: UnsafeMutableRawPointer, byteCount: Int) {
-        guard byteCount <= Self.maxBytes else { free(ptr); return }
-        lock.lock()
-        if buffers.count < Self.maxCached {
-            buffers.append((ptr, byteCount))
-            lock.unlock()
-            return
-        }
-        // Evict the smallest buffer if this one is larger, otherwise drop this one.
-        if let minIdx = buffers.indices.min(by: { buffers[$0].capacity < buffers[$1].capacity }),
-           buffers[minIdx].capacity < byteCount {
-            let evicted = buffers[minIdx].ptr
-            buffers[minIdx] = (ptr, byteCount)
-            lock.unlock()
-            free(evicted)
-            return
-        }
-        lock.unlock()
-        free(ptr)
-    }
-}
 #endif

@@ -717,7 +717,53 @@ private struct RasterBand: @unchecked Sendable {
 @inline(__always) private func greatest(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> { simd_max(a, b) }
 @inline(__always) private func whole(_ a: SIMD4<Float>) -> SIMD4<Int32> { simd_int(a) }
 #else
-@inline(__always) private func least(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> { pointwiseMin(a, b) }
-@inline(__always) private func greatest(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> { pointwiseMax(a, b) }
+@inline(__always) private func least(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> { a.replacing(with: b, where: b .< a) }
+@inline(__always) private func greatest(_ a: SIMD4<Float>, _ b: SIMD4<Float>) -> SIMD4<Float> { a.replacing(with: b, where: b .> a) }
 @inline(__always) private func whole(_ a: SIMD4<Float>) -> SIMD4<Int32> { SIMD4<Int32>(a) }
 #endif
+
+/// Reuses recent raster backing buffers across frames to avoid per-frame large allocations and page-zeroing churn.
+final class RasterBufferPool: @unchecked Sendable {
+    static let shared = RasterBufferPool()
+    private let lock = NSLock()
+    private var buffers: [(ptr: UnsafeMutableRawPointer, capacity: Int)] = []
+    private static let maxCached = 2
+    private static let maxBytes = 32 * 1024 * 1024
+
+    func acquire(byteCount: Int) -> UnsafeMutableRawPointer? {
+        guard byteCount > 0 else { return nil }
+        lock.lock()
+        var found: UnsafeMutableRawPointer?
+        if let idx = buffers.firstIndex(where: { $0.capacity >= byteCount && $0.capacity <= byteCount * 2 }) {
+            found = buffers.remove(at: idx).ptr
+        }
+        lock.unlock()
+        if let ptr = found {
+            ptr.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+            return ptr
+        }
+        let ptr = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
+        ptr.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
+        return ptr
+    }
+
+    func release(_ ptr: UnsafeMutableRawPointer, byteCount: Int) {
+        guard byteCount <= Self.maxBytes else { ptr.deallocate(); return }
+        lock.lock()
+        if buffers.count < Self.maxCached {
+            buffers.append((ptr, byteCount))
+            lock.unlock()
+            return
+        }
+        if let minIdx = buffers.indices.min(by: { buffers[$0].capacity < buffers[$1].capacity }),
+           buffers[minIdx].capacity < byteCount {
+            let evicted = buffers[minIdx].ptr
+            buffers[minIdx] = (ptr, byteCount)
+            lock.unlock()
+            evicted.deallocate()
+            return
+        }
+        lock.unlock()
+        ptr.deallocate()
+    }
+}
