@@ -70,6 +70,7 @@ extension RenderDisplayList {
 
     /// Where things are drawn that come out different, if only by a little, when a part of them is left out.
     private func indivisible(extent: @escaping RenderTextExtent) -> [RenderRect] {
+        guard commands.contains(where: \.isIndivisible) else { return [] }
         var place = RenderPlace(extent: extent)
         var found: [RenderRect] = []
         // How many scopes are open in the group being gone through, and all that is drawn in it.
@@ -509,6 +510,14 @@ extension RenderBlendMode {
 private extension RenderPath {
     /// A rectangle that holds all its points, those that only pull from its curves too; `nil` without any.
     var bounds: RenderRect? {
+        if let primitive {
+            switch primitive {
+            case .ellipse(let r): return r
+            case .line(let a, let b):
+                let left = min(a.x, b.x), right = max(a.x, b.x), top = min(a.y, b.y), bottom = max(a.y, b.y)
+                return RenderRect(x: left, y: top, width: right - left, height: bottom - top)
+            }
+        }
         var left = Double.infinity, top = Double.infinity, right = -Double.infinity, bottom = -Double.infinity
         func add(_ p: RenderPoint) {
             left = min(left, p.x)

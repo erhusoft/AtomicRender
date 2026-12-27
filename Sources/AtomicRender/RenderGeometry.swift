@@ -55,8 +55,47 @@ public struct RenderPath: Equatable, Sendable {
         case close
     }
 
-    public var elements: [Element]
-    public init(elements: [Element] = []) { self.elements = elements }
+    /// Compact inline geometry for the most frequent canvas primitives, avoiding per-primitive `[Element]` heap allocations.
+    public enum Primitive: Equatable, Sendable {
+        case ellipse(RenderRect)
+        case line(RenderPoint, RenderPoint)
+    }
+
+    private enum Storage: Equatable, Sendable {
+        case primitive(Primitive)
+        case elements([Element])
+    }
+
+    private var storage: Storage
+
+    public var primitive: Primitive? {
+        if case let .primitive(p) = storage { return p }
+        return nil
+    }
+
+    public var elements: [Element] {
+        get {
+            switch storage {
+            case .elements(let list): return list
+            case .primitive(.line(let a, let b)): return [.move(a), .line(b)]
+            case .primitive(.ellipse(let r)): return Self.ellipseElements(in: r)
+            }
+        }
+        set {
+            storage = .elements(newValue)
+        }
+    }
+
+    public init(elements: [Element] = []) { self.storage = .elements(elements) }
+    private init(primitive: Primitive) { self.storage = .primitive(primitive) }
+
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        switch (lhs.storage, rhs.storage) {
+        case let (.primitive(a), .primitive(b)): return a == b
+        case let (.elements(a), .elements(b)): return a == b
+        default: return lhs.elements == rhs.elements
+        }
+    }
 
     public static func rect(_ r: RenderRect) -> Self {
         Self(elements: [.move(.init(x: r.x, y: r.y)), .line(.init(x: r.x + r.width, y: r.y)),
@@ -64,16 +103,24 @@ public struct RenderPath: Equatable, Sendable {
                         .line(.init(x: r.x, y: r.y + r.height)), .close])
     }
 
+    public static func line(from a: RenderPoint, to b: RenderPoint) -> Self {
+        Self(primitive: .line(a, b))
+    }
+
     public static func ellipse(in r: RenderRect) -> Self {
+        Self(primitive: .ellipse(r))
+    }
+
+    private static func ellipseElements(in r: RenderRect) -> [Element] {
         let cx = r.x + r.width / 2, cy = r.y + r.height / 2
         let rx = r.width / 2, ry = r.height / 2, k = 0.5522847498307936
-        return Self(elements: [
+        return [
             .move(.init(x: cx + rx, y: cy)),
             .cubic(control1: .init(x: cx + rx, y: cy + k * ry), control2: .init(x: cx + k * rx, y: cy + ry), end: .init(x: cx, y: cy + ry)),
             .cubic(control1: .init(x: cx - k * rx, y: cy + ry), control2: .init(x: cx - rx, y: cy + k * ry), end: .init(x: cx - rx, y: cy)),
             .cubic(control1: .init(x: cx - rx, y: cy - k * ry), control2: .init(x: cx - k * rx, y: cy - ry), end: .init(x: cx, y: cy - ry)),
             .cubic(control1: .init(x: cx + k * rx, y: cy - ry), control2: .init(x: cx + rx, y: cy - k * ry), end: .init(x: cx + rx, y: cy)), .close,
-        ])
+        ]
     }
 
     /// The radius of each corner of a rectangle.

@@ -14,10 +14,10 @@ struct DrawingRaster {
     /// The straight line drawn thinner than this looks the same with its ends cut upright.
     static let thinnestShape = 3.0
     /// How many draw at the same time.
-    static let workers = 4
+    static let workers = 8
 
     fileprivate struct Item {
-        enum Kind { case line, shape, alternateShape, mask }
+        enum Kind { case line, disc, shape, alternateShape, mask }
         var kind: Kind
         /// Its edges, or the line itself: four coordinates each. For a mask, which one it is.
         var first: Int
@@ -39,11 +39,14 @@ struct DrawingRaster {
     private var coordinates: [Float] = []
     private var shades: [UInt32] = []
     private var shadesOf: [RasterColor: Int] = [:]
+    private var lastShadeColor: RasterColor?
+    private var lastShadeOffset = 0
     private var masks: [RasterMask] = []
 
-    init(width: Int, height: Int) {
+    init(width: Int, height: Int, expectedItems: Int = 0) {
         self.width = width
         self.height = height
+        if expectedItems > 0 { items.reserveCapacity(expectedItems) }
     }
 
     var isEmpty: Bool { items.isEmpty }
@@ -64,11 +67,30 @@ struct DrawingRaster {
 
     /// Where the color is with each part of a pixel covered.
     private mutating func shades(of color: RasterColor) -> Int {
-        if let known = shadesOf[color] { return known }
+        if let lastShadeColor, lastShadeColor == color { return lastShadeOffset }
+        if let known = shadesOf[color] {
+            lastShadeColor = color; lastShadeOffset = known
+            return known
+        }
         let first = shades.count
         shadesOf[color] = first
         for level in 0...255 { shades.append(color.covering(level)) }
+        lastShadeColor = color; lastShadeOffset = first
         return first
+    }
+
+    /// Adds a filled circle directly by center and radius in pixels, bypassing Bezier path detection and tessellation.
+    mutating func addDisc(cx: Double, cy: Double, radius r: Double, color: RasterColor) {
+        guard r > 0, cx.isFinite, cy.isFinite, r.isFinite else { return }
+        let reach = Float(r + 1), fcx = Float(cx), fcy = Float(cy)
+        guard fcx + reach > 0, fcy + reach > 0, fcx - reach < Float(width), fcy - reach < Float(height) else { return }
+        var item = Item(kind: .disc, first: 0, count: 0, color: color,
+                        left: fcx - reach, top: fcy - reach, right: fcx + reach, bottom: fcy + reach)
+        item.width = Float(r)
+        item.on = fcx
+        item.off = fcy
+        item.shades = shades(of: color)
+        items.append(item)
     }
 
     /// Adds a color as strong as `mask` tells, drawn larger or smaller to fill a rectangle.
@@ -97,8 +119,52 @@ struct DrawingRaster {
         last = point
     }
 
+    /// Detects a canonical 4-cubic circle (`[move, cubic×4, close]`) after `place`, returning `(cx, cy, r)`.
+    @inline(__always)
+    private static func detectCircle(_ elements: [RenderPath.Element], place: (RenderPoint) -> RenderPoint) -> (Double, Double, Double)? {
+        guard elements.count == 6,
+              case let .move(m0) = elements[0],
+              case let .cubic(a1, a2, e1) = elements[1],
+              case let .cubic(b1, b2, e2) = elements[2],
+              case let .cubic(c1, c2, e3) = elements[3],
+              case let .cubic(d1, d2, e4) = elements[4],
+              case .close = elements[5]
+        else { return nil }
+        let p0 = place(m0), p1 = place(e1), p2 = place(e2), p3 = place(e3), p4 = place(e4)
+        guard abs(p4.x - p0.x) < 0.02, abs(p4.y - p0.y) < 0.02 else { return nil }
+        let cx = (p0.x + p2.x) * 0.5, cy = (p0.y + p2.y) * 0.5
+        guard abs((p1.x + p3.x) * 0.5 - cx) < 0.05, abs((p1.y + p3.y) * 0.5 - cy) < 0.05 else { return nil }
+        let v0x = p0.x - cx, v0y = p0.y - cy
+        let v1x = p1.x - cx, v1y = p1.y - cy
+        let r0 = hypot(v0x, v0y), r1 = hypot(v1x, v1y)
+        guard r0 > 0.25, r0.isFinite, abs(r0 - r1) < max(0.05, r0 * 0.01) else { return nil }
+        // Orthogonal axes
+        guard abs(v0x * v1x + v0y * v1y) < r0 * r0 * 0.02 else { return nil }
+        // Check cubic control points match kappa (~0.55228475)
+        let k = 0.5522847498307935
+        let tol = max(0.08, r0 * 0.04)
+        @inline(__always)
+        func near(_ actual: RenderPoint, _ ex: Double, _ ey: Double) -> Bool {
+            abs(actual.x - ex) <= tol && abs(actual.y - ey) <= tol
+        }
+        guard near(place(a1), p0.x + k * v1x, p0.y + k * v1y),
+              near(place(a2), p1.x + k * v0x, p1.y + k * v0y),
+              near(place(b1), p1.x - k * v0x, p1.y - k * v0y),
+              near(place(b2), p2.x + k * v1x, p2.y + k * v1y),
+              near(place(c1), p2.x - k * v1x, p2.y - k * v1y),
+              near(place(c2), p3.x - k * v0x, p3.y - k * v0y),
+              near(place(d1), p3.x + k * v0x, p3.y + k * v0y),
+              near(place(d2), p0.x - k * v1x, p0.y - k * v1y)
+        else { return nil }
+        return (cx, cy, (r0 + r1) * 0.5)
+    }
+
     /// Adds what is inside of a path, with each of its points where `place` tells.
     mutating func addShape(_ elements: [RenderPath.Element], rule: RenderFillRule, color: RasterColor, place: (RenderPoint) -> RenderPoint) {
+        if let (cx, cy, r) = Self.detectCircle(elements, place: place) {
+            addDisc(cx: cx, cy: cy, radius: r, color: color)
+            return
+        }
         let first = coordinates.count
         var start = RenderPoint(x: 0, y: 0), last = start
         var item = Item(kind: rule == .evenOdd ? .alternateShape : .shape, first: first, count: 0, color: color,
@@ -162,17 +228,40 @@ struct DrawingRaster {
     /// the colors multiplied by their alpha.
     func draw(into pixels: UnsafeMutablePointer<UInt32>, bands: Int? = nil, workers: Int = Self.workers) {
         guard width > 0, height > 0, !items.isEmpty else { return }
+        let workers = max(1, min(workers, ProcessInfo.processInfo.activeProcessorCount)), height = height
+        let count = max(1, min(bands ?? workers * 8, height / 16))
+        // Pre-bin item indices into horizontal bands when there are many items, so each band only visits overlapping
+        // items in exact painter's order instead of scanning all items `count` times.
+        var bandBins: [[Int]] = []
+        if count > 1 && items.count >= 256 {
+            bandBins = Array(repeating: [], count: count)
+            let invHeight = Float(count) / Float(height)
+            for idx in items.indices {
+                let item = items[idx]
+                let b0 = max(0, min(count - 1, Int(floor(item.top * invHeight)) - 1))
+                let b1 = max(0, min(count - 1, Int(floor(item.bottom * invHeight)) + 1))
+                if b0 <= b1 {
+                    for b in b0...b1 { bandBins[b].append(idx) }
+                }
+            }
+        }
+        let frozenBins = bandBins
+        let useBins = !frozenBins.isEmpty
         items.withUnsafeBufferPointer { items in
             coordinates.withUnsafeBufferPointer { coordinates in
                 shades.withUnsafeBufferPointer { shades in
                     let band = RasterBand(pixels: pixels, width: width, items: items, coordinates: coordinates.baseAddress, shades: shades.baseAddress, masks: masks)
-                    // Several for each one that draws, as some have more to draw and some go slower.
-                    let workers = max(1, min(workers, ProcessInfo.processInfo.activeProcessorCount)), height = height
-                    let count = max(1, min(bands ?? workers * 8, height / 16))
                     guard count > 1 else { return band.draw(0..<height) }
                     let next = NextBand(count: count)
                     DispatchQueue.concurrentPerform(iterations: min(workers, count)) { @Sendable _ in
-                        while let index = next.take() { band.draw(height * index / count..<height * (index + 1) / count) }
+                        while let index = next.take() {
+                            let rows = height * index / count..<height * (index + 1) / count
+                            if useBins {
+                                band.draw(rows, itemIndices: frozenBins[index])
+                            } else {
+                                band.draw(rows)
+                            }
+                        }
                     }
                 }
             }
@@ -246,14 +335,104 @@ private struct RasterBand: @unchecked Sendable {
         defer { cells?.deallocate() }
         for item in items {
             guard item.bottom > Float(rows.lowerBound), item.top < Float(rows.upperBound) else { continue }
-            if item.kind == .line {
-                drawLine(item, in: rows)
-            } else if item.kind == .mask {
-                drawMask(item, in: rows)
-            } else {
-                let room = cells ?? .allocate(capacity: rows.count * (width + 2))
-                cells = room
-                drawShape(item, in: rows, cells: room)
+            drawItem(item, in: rows, cells: &cells)
+        }
+    }
+
+    func draw(_ rows: Range<Int>, itemIndices: [Int]) {
+        guard !itemIndices.isEmpty else { return }
+        var cells: UnsafeMutablePointer<Float>?
+        defer { cells?.deallocate() }
+        for idx in itemIndices {
+            let item = items[idx]
+            guard item.bottom > Float(rows.lowerBound), item.top < Float(rows.upperBound) else { continue }
+            drawItem(item, in: rows, cells: &cells)
+        }
+    }
+
+    @inline(__always)
+    private func drawItem(_ item: DrawingRaster.Item, in rows: Range<Int>, cells: inout UnsafeMutablePointer<Float>?) {
+        if item.kind == .line {
+            drawLine(item, in: rows)
+        } else if item.kind == .disc {
+            drawDisc(item, in: rows)
+        } else if item.kind == .mask {
+            drawMask(item, in: rows)
+        } else {
+            let room = cells ?? .allocate(capacity: rows.count * (width + 2))
+            cells = room
+            drawShape(item, in: rows, cells: room)
+        }
+    }
+
+    // MARK: Discs
+
+    /// Draws an anti-aliased filled circle analytically using 8 vertical sub-rows computed with SIMD4<Float>.
+    /// All 8 chord endpoints `[L, R]` are computed once per row via two vectorized `squareRoot()` ops (zero per pixel).
+    private func drawDisc(_ item: DrawingRaster.Item, in rows: Range<Int>) {
+        guard let shades else { return }
+        let tones = shades + item.shades
+        let cx = item.on, cy = item.off, r = item.width
+        let r2 = r * r
+        let top = max(rows.lowerBound, Int((cy - r).rounded(.down)))
+        let bottom = min(rows.upperBound, Int((cy + r).rounded(.up)))
+        let clipLeft = max(0, Int((cx - r).rounded(.down)))
+        let clipRight = min(width, Int((cx + r).rounded(.up)))
+        guard top < bottom, clipLeft < clipRight else { return }
+        let solid = tones[255]
+        let offA = SIMD4<Float>(0.0625, 0.1875, 0.3125, 0.4375)
+        let offB = SIMD4<Float>(0.5625, 0.6875, 0.8125, 0.9375)
+        let vCx = SIMD4<Float>(repeating: cx)
+        let vCy = SIMD4<Float>(repeating: cy)
+        let vR2 = SIMD4<Float>(repeating: r2)
+        let vZero = SIMD4<Float>.zero
+        for row in top..<bottom {
+            let vFy = SIMD4<Float>(repeating: Float(row))
+            let dyA = vFy + offA - vCy
+            let dyB = vFy + offB - vCy
+            let remA = greatest(vR2 - dyA * dyA, vZero)
+            let remB = greatest(vR2 - dyB * dyB, vZero)
+            let hA = remA.squareRoot()
+            let hB = remB.squareRoot()
+            let maxV = greatest(hA, hB)
+            let maxH = max(max(maxV[0], maxV[1]), max(maxV[2], maxV[3]))
+            guard maxH > 0 else { continue }
+            let lA = vCx - hA, rA = vCx + hA
+            let lB = vCx - hB, rB = vCx + hB
+            let c0 = max(clipLeft, Int((cx - maxH).rounded(.down)))
+            let c1 = min(clipRight, Int((cx + maxH).rounded(.up)))
+            guard c0 < c1 else { continue }
+            let rowPixels = pixels + row * width
+            let minV = least(hA, hB)
+            let minH = min(min(minV[0], minV[1]), min(minV[2], minV[3]))
+            if minH > 0 {
+                let solidStart = max(c0, Int((cx - minH).rounded(.up)))
+                let solidEnd = min(c1, Int((cx + minH).rounded(.down)))
+                if solidStart < solidEnd {
+                    for col in c0..<solidStart {
+                        let x0 = SIMD4<Float>(repeating: Float(col)), x1 = SIMD4<Float>(repeating: Float(col + 1))
+                        let ov = greatest(least(x1, rA) - greatest(x0, lA), vZero) + greatest(least(x1, rB) - greatest(x0, lB), vZero)
+                        let cov = (ov[0] + ov[1] + ov[2] + ov[3]) * 0.125
+                        let level = Int(cov * 255 + 0.5)
+                        if level > 0 { Self.mix(tones[min(255, level)], over: rowPixels + col) }
+                    }
+                    Self.mix(solid, over: rowPixels + solidStart, count: solidEnd - solidStart)
+                    for col in solidEnd..<c1 {
+                        let x0 = SIMD4<Float>(repeating: Float(col)), x1 = SIMD4<Float>(repeating: Float(col + 1))
+                        let ov = greatest(least(x1, rA) - greatest(x0, lA), vZero) + greatest(least(x1, rB) - greatest(x0, lB), vZero)
+                        let cov = (ov[0] + ov[1] + ov[2] + ov[3]) * 0.125
+                        let level = Int(cov * 255 + 0.5)
+                        if level > 0 { Self.mix(tones[min(255, level)], over: rowPixels + col) }
+                    }
+                    continue
+                }
+            }
+            for col in c0..<c1 {
+                let x0 = SIMD4<Float>(repeating: Float(col)), x1 = SIMD4<Float>(repeating: Float(col + 1))
+                let ov = greatest(least(x1, rA) - greatest(x0, lA), vZero) + greatest(least(x1, rB) - greatest(x0, lB), vZero)
+                let cov = (ov[0] + ov[1] + ov[2] + ov[3]) * 0.125
+                let level = Int(cov * 255 + 0.5)
+                if level > 0 { Self.mix(tones[min(255, level)], over: rowPixels + col) }
             }
         }
     }

@@ -123,16 +123,23 @@ enum RasterizedRun {
         guard use == .always || oneByOne > atOnce + area.width * area.height * 1.5 else { return false }
 
         let width = Int(area.width), height = Int(area.height)
-        var raster = DrawingRaster(width: width, height: height)
+        var raster = DrawingRaster(width: width, height: height, expectedItems: commands.count)
         func place(_ point: RenderPoint) -> RenderPoint {
             RenderPoint(x: ctm.a * point.x + ctm.c * point.y + ctm.tx - area.minX, y: area.maxY - (ctm.b * point.x + ctm.d * point.y + ctm.ty))
         }
         var colors: [RenderColor: RasterColor] = [:]
+        var lastColor: RenderColor?
+        var lastRaw: RasterColor?
         func raw(_ color: RenderColor) -> RasterColor? {
-            if let known = colors[color] { return known }
+            if let lastColor, lastColor == color { return lastRaw }
+            if let known = colors[color] {
+                lastColor = color; lastRaw = known
+                return known
+            }
             guard let parts = color.cgColor.converted(to: space, intent: .defaultIntent, options: nil)?.components, parts.count == 4 else { return nil }
             let raw = RasterColor(red: parts[0], green: parts[1], blue: parts[2], alpha: parts[3])
             colors[color] = raw
+            lastColor = color; lastRaw = raw
             return raw
         }
         for index in commands.indices {
@@ -149,7 +156,13 @@ enum RasterizedRun {
                 raster.add(kept.mask, left: first.x, top: first.y, right: last.x, bottom: last.y, color: color)
             case let .fill(path, .color(color), rule):
                 guard let color = raw(color) else { return false }
-                raster.addShape(path.elements, rule: rule, color: color, place: place)
+                if case let .ellipse(rect) = path.primitive,
+                   rect.width > 0, abs(rect.width - rect.height) < max(0.05, rect.width * 0.01) {
+                    let center = place(RenderPoint(x: rect.x + rect.width * 0.5, y: rect.y + rect.height * 0.5))
+                    raster.addDisc(cx: center.x, cy: center.y, radius: rect.width * 0.5 * scale, color: color)
+                } else {
+                    raster.addShape(path.elements, rule: rule, color: color, place: place)
+                }
             case let .stroke(path, .color(color), style):
                 guard let color = raw(color) else { return false }
                 if let (a, b, dash) = line(path, style, scale: scale) {
@@ -161,12 +174,13 @@ enum RasterizedRun {
             }
         }
         guard !raster.isEmpty else { return true }
-        guard let memory = calloc(width * height, 4) else { return false }
+        let byteCount = width * height * 4
+        guard let memory = RasterBufferPool.shared.acquire(byteCount: byteCount) else { return false }
         raster.draw(into: memory.bindMemory(to: UInt32.self, capacity: width * height))
-        guard let provider = CGDataProvider(dataInfo: nil, data: memory, size: width * height * 4, releaseData: { _, data, _ in
-            free(UnsafeMutableRawPointer(mutating: data))
+        guard let provider = CGDataProvider(dataInfo: nil, data: memory, size: byteCount, releaseData: { _, data, size in
+            RasterBufferPool.shared.release(UnsafeMutableRawPointer(mutating: data), byteCount: size)
         }) else {
-            free(memory)
+            RasterBufferPool.shared.release(memory, byteCount: byteCount)
             return false
         }
         guard let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: width * 4, space: space,
@@ -185,15 +199,33 @@ enum RasterizedRun {
     }
 
     private static func isStraight(_ command: RenderCommand) -> Bool {
-        if case let .stroke(path, _, _) = command { path.elements.count == 2 } else { false }
+        if case let .stroke(path, _, _) = command {
+            if case .line? = path.primitive { return true }
+            return path.elements.count == 2
+        }
+        return false
     }
 
     /// Where a line or a shape is, and perhaps a little more.
     private static func bounds(of command: RenderCommand) -> CGRect {
         let path: RenderPath, reach: Double
         switch command {
-        case let .fill(shape, _, _): (path, reach) = (shape, 0)
-        case let .stroke(line, _, style): (path, reach) = (line, style.width * (line.elements.count > 2 ? max(1, style.miterLimit) : 1))
+        case let .fill(shape, _, _):
+            if case let .ellipse(r) = shape.primitive {
+                return CGRect(x: r.x, y: r.y, width: r.width, height: r.height)
+            }
+            (path, reach) = (shape, 0)
+        case let .stroke(line, _, style):
+            if case let .line(a, b) = line.primitive {
+                let left = min(a.x, b.x), right = max(a.x, b.x), top = min(a.y, b.y), bottom = max(a.y, b.y)
+                let r = style.width
+                return CGRect(x: left - r, y: top - r, width: right - left + 2 * r, height: bottom - top + 2 * r)
+            }
+            if case let .ellipse(e) = line.primitive {
+                let r = style.width * max(1, style.miterLimit)
+                return CGRect(x: e.x - r, y: e.y - r, width: e.width + 2 * r, height: e.height + 2 * r)
+            }
+            (path, reach) = (line, style.width * (line.elements.count > 2 ? max(1, style.miterLimit) : 1))
         default: return .null
         }
         var left = Double.infinity, top = Double.infinity, right = -Double.infinity, bottom = -Double.infinity
@@ -215,8 +247,15 @@ enum RasterizedRun {
 
     /// The ends of a thin straight line, and its dashes in pixels.
     private static func line(_ path: RenderPath, _ style: RenderStroke, scale: Double) -> (RenderPoint, RenderPoint, (on: Double, off: Double)?)? {
-        guard path.elements.count == 2, case let .move(a) = path.elements[0], case let .line(b) = path.elements[1],
-              style.lineCap == .butt, style.width * scale <= DrawingRaster.thinnestShape, style.dashPhase >= 0 else { return nil }
+        guard style.lineCap == .butt, style.width * scale <= DrawingRaster.thinnestShape, style.dashPhase >= 0 else { return nil }
+        let a: RenderPoint, b: RenderPoint
+        if case let .line(p0, p1) = path.primitive {
+            (a, b) = (p0, p1)
+        } else {
+            let elems = path.elements
+            guard elems.count == 2, case let .move(p0) = elems[0], case let .line(p1) = elems[1] else { return nil }
+            (a, b) = (p0, p1)
+        }
         switch style.dash.count {
         case 0: return (a, b, nil)
         case 1 where style.dash[0] > 0: return (a, b, (style.dash[0] * scale, style.dash[0] * scale))
@@ -245,6 +284,51 @@ enum RasterizedRun {
             }
         }
         return elements
+    }
+}
+
+/// Reuses recent raster backing buffers across frames to avoid per-frame `vm_allocate` / `madvise` churn on large canvases.
+private final class RasterBufferPool: @unchecked Sendable {
+    static let shared = RasterBufferPool()
+    private let lock = NSLock()
+    private var buffers: [(ptr: UnsafeMutableRawPointer, capacity: Int)] = []
+    private static let maxCached = 2
+    private static let maxBytes = 32 * 1024 * 1024
+
+    func acquire(byteCount: Int) -> UnsafeMutableRawPointer? {
+        guard byteCount > 0 else { return nil }
+        lock.lock()
+        var found: UnsafeMutableRawPointer?
+        if let idx = buffers.firstIndex(where: { $0.capacity >= byteCount && $0.capacity <= byteCount * 2 }) {
+            found = buffers.remove(at: idx).ptr
+        }
+        lock.unlock()
+        if let ptr = found {
+            memset(ptr, 0, byteCount)
+            return ptr
+        }
+        return calloc(1, byteCount)
+    }
+
+    func release(_ ptr: UnsafeMutableRawPointer, byteCount: Int) {
+        guard byteCount <= Self.maxBytes else { free(ptr); return }
+        lock.lock()
+        if buffers.count < Self.maxCached {
+            buffers.append((ptr, byteCount))
+            lock.unlock()
+            return
+        }
+        // Evict the smallest buffer if this one is larger, otherwise drop this one.
+        if let minIdx = buffers.indices.min(by: { buffers[$0].capacity < buffers[$1].capacity }),
+           buffers[minIdx].capacity < byteCount {
+            let evicted = buffers[minIdx].ptr
+            buffers[minIdx] = (ptr, byteCount)
+            lock.unlock()
+            free(evicted)
+            return
+        }
+        lock.unlock()
+        free(ptr)
     }
 }
 #endif

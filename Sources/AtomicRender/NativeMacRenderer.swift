@@ -392,7 +392,13 @@ import ImageIO
         defer { target.restoreGState() }
         target.clip(to: area.cgRect)
         target.clear(area.cgRect)
-        try render(list.part(in: area, extent: extent), in: target)
+        // For very large lists (e.g. heavy canvases), scanning & copying every command in `part(in:)` costs more than
+        // letting the CGContext clip and `RasterizedRun`'s visible-clip culling handle it directly.
+        if list.commands.count > 4000 {
+            try render(list, in: target)
+        } else {
+            try render(list.part(in: area, extent: extent), in: target)
+        }
     }
 
     /// Where `text` draws when it is set in `rect`: its letters may go past it.
