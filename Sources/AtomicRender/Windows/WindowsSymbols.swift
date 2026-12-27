@@ -200,6 +200,37 @@ extension WindowsRenderer {
                 if name == "chart.bar" { outline(bar, 0.75) } else { solid(bar) }
             }
         case "circle.grid.3x3": for x in [0.18, 0.5, 0.82] { for y in [0.18, 0.5, 0.82] { solid(.ellipse(in: area(x - 0.1, y - 0.1, 0.2, 0.2))) } }
+        case "command":
+            outline(.roundedRect(area(0.3, 0.3, 0.4, 0.4), radius: side * 0.06))
+            for (cx, cy) in [(0.22, 0.22), (0.78, 0.22), (0.22, 0.78), (0.78, 0.78)] {
+                outline(.ellipse(in: area(cx - 0.13, cy - 0.13, 0.26, 0.26)), 0.8)
+            }
+            for (x1, y1, x2, y2) in [(0.3, 0.3, 0.26, 0.26), (0.7, 0.3, 0.74, 0.26), (0.3, 0.7, 0.26, 0.74), (0.7, 0.7, 0.74, 0.74)] {
+                line((x1, y1), (x2, y2), scale: 0.8)
+            }
+        case "cursorarrow":
+            solid(RenderPath(elements: [
+                .move(at(0.28, 0.08)), .line(at(0.28, 0.72)), .line(at(0.44, 0.58)), .line(at(0.54, 0.86)),
+                .line(at(0.66, 0.8)), .line(at(0.56, 0.54)), .line(at(0.76, 0.52)), .close,
+            ]))
+        case "hand.draw":
+            outline(.roundedRect(area(0.32, 0.42, 0.42, 0.42), radius: side * 0.16))
+            line((0.44, 0.44), (0.44, 0.12), scale: 0.9)
+            for (y1, y2) in [(0.3, 0.24), (0.5, 0.5), (0.7, 0.76)] { line((0.26, y1), (0.12, y2), scale: 0.7) }
+        case "gauge.with.dots.needle.67percent", "gauge":
+            outline(.ellipse(in: area(0.08, 0.1, 0.84, 0.84)), 0.8)
+            line((0.5, 0.52), (0.72, 0.28), scale: 1)
+            solid(.ellipse(in: area(0.06, 0.82, 0.13, 0.13)))
+            solid(.ellipse(in: area(0.81, 0.82, 0.13, 0.13)))
+        case "point.3.connected.trianglepath.dotted", "point.3.connected.trianglepath":
+            outline(RenderPath(elements: [.move(at(0.5, 0.12)), .line(at(0.86, 0.8)), .line(at(0.14, 0.8)), .close]), 0.7)
+            for (cx, cy) in [(0.5, 0.12), (0.86, 0.8), (0.14, 0.8)] { solid(.ellipse(in: area(cx - 0.09, cy - 0.09, 0.18, 0.18))) }
+        case "rectangle.on.rectangle":
+            outline(.roundedRect(area(0.2, 0.08, 0.76, 0.52), radius: side * 0.08), 0.75)
+            outline(.roundedRect(area(0.04, 0.4, 0.76, 0.52), radius: side * 0.08))
+        case "arrow.turn.down.right":
+            line((0.3, 0.12), (0.3, 0.5), (0.82, 0.5), scale: 1.05)
+            line((0.62, 0.3), (0.82, 0.5), (0.62, 0.7), scale: 1.05)
         default: return false
         }
         return true
