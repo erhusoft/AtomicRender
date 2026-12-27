@@ -65,7 +65,24 @@ public enum WindowsSymbols {
         "bubble.left": 0xE8BD, "power": 0xE7E8, "shield": 0xEA18, "key": 0xE8D7, "key.fill": 0xE8D7, "ladybug": 0xEBE8, "crop": 0xE7A8,
         "chart.bar.doc.horizontal": 0xE9F9, "externaldrive": 0xEDA2, "server.rack": 0xE968, "network": 0xE968, "qrcode": 0xED14,
         "newspaper": 0xE900, "graduationcap": 0xE7BE, "briefcase": 0xE821, "flame": 0xECAD, "drop": 0xEB42, "drop.fill": 0xEB42,
-        "face.smiling": 0xE76E, "gift": 0xE8F1, "wand.and.rays": 0xE771, "cube": 0xF158, "square.stack.3d.up": 0xE81E, "square.3.layers.3d": 0xE81E,
+        "face.smiling": 0xE76E, "gift": 0xE8F1, "wand.and.rays": 0xE771, "cube": 0xF158, "cube.transparent": 0xF158,
+        "square.stack.3d.up": 0xE81E, "square.3.layers.3d": 0xE81E,
+        "circle.hexagongrid": 0xEC26, "scope": 0xF272, "rectangle.3.group": 0xF246, "clock.arrow.circlepath": 0xE81C,
+        "memorychip": 0xE950, "memorychip.fill": 0xE950, "cpu": 0xE950, "cpu.fill": 0xE950,
+        "list.bullet.indent": 0xF168, "point.topleft.down.to.point.bottomright.curvepath": 0xEC26,
+        "plus.square.on.square": 0xF407, "play.rectangle": 0xEF3B, "rectangle.portrait": 0xEE64,
+        "list.bullet.rectangle.portrait": 0xF0E3, "rectangle.and.pencil.and.ellipsis": 0xE8A1,
+        "rectangle.bottomhalf.inset.filled": 0xED1E, "plus.rectangle.portrait": 0xF407,
+        "plus.square.dashed": 0xEF20, "plus.viewfinder": 0xF19D, "square.and.arrow.down.on.square": 0xE896,
+        "person.crop.circle": 0xE77B, "person.badge.key": 0xE748, "hand.wave": 0xE7C9, "hand.point.up.braille": 0xE7C9,
+        "arrow.up.to.line": 0xF71C, "arrow.triangle.branch": 0xEC26, "arrow.triangle.swap": 0xF1CB,
+        "arrow.triangle.turn.up.right.diamond.fill": 0xE8AB, "chevron.left.forwardslash.chevron.right": 0xE943,
+        "curlybraces": 0xE943, "cylinder": 0xEE94, "cylinder.fill": 0xEE94, "cylinder.split.1x2.fill": 0xEE94,
+        "doc.text.magnifyingglass": 0xF8A5, "exclamationmark.bubble": 0xE8BD, "text.bubble": 0xE8BD,
+        "bubble.middle.top": 0xE90A, "forward.frame": 0xF8AD, "lock.shield": 0xEA18, "shield.lefthalf.filled": 0xEA18,
+        "puzzlepiece": 0xEA86, "puzzlepiece.extension": 0xEA86, "puzzlepiece.fill": 0xEA86,
+        "waveform.path.ecg": 0xE9D9, "fx": 0xE8EF, "variable": 0xE943, "x.squareroot": 0xE8EF,
+        "return": 0xE751, "scroll": 0xE8CB,
     ]
 }
 
@@ -117,7 +134,7 @@ extension WindowsRenderer {
     }
 
     private func drawCharacter(_ name: String, in box: RenderRect, color: RenderColor) -> Bool {
-        let signs = ["dollarsign": "$", "eurosign": "€", "questionmark": "?", "exclamationmark": "!", "info": "i", "percent": "%", "number": "#", "at": "@"]
+        let signs = ["dollarsign": "$", "eurosign": "€", "questionmark": "?", "exclamationmark": "!", "info": "i", "percent": "%", "number": "#", "at": "@", "equal": "="]
         let isPlain = name.count <= 2 && name.allSatisfy { $0.isLetter || $0.isNumber }
         guard let sign = signs[name] ?? (isPlain ? name.uppercased() : nil) else { return false }
         var text = RenderText(sign, fontSize: box.height * 0.56, color: color, alignment: .center)
@@ -168,6 +185,8 @@ extension WindowsRenderer {
         case "capsule": outline(.roundedRect(area(0.05, 0.27, 0.9, 0.46), radius: side * 0.23))
         case "triangle": outline(RenderPath(elements: [.move(at(0.5, 0.12)), .line(at(0.93, 0.86)), .line(at(0.07, 0.86)), .close]))
         case "triangle.fill": solid(RenderPath(elements: [.move(at(0.5, 0.1)), .line(at(0.95, 0.88)), .line(at(0.05, 0.88)), .close]))
+        case "diamond": outline(RenderPath(elements: [.move(at(0.5, 0.08)), .line(at(0.92, 0.5)), .line(at(0.5, 0.92)), .line(at(0.08, 0.5)), .close]))
+        case "diamond.fill": solid(RenderPath(elements: [.move(at(0.5, 0.06)), .line(at(0.94, 0.5)), .line(at(0.5, 0.94)), .line(at(0.06, 0.5)), .close]))
         case "sidebar.left", "sidebar.right":
             outline(.roundedRect(area(0.03, 0.14, 0.94, 0.72), radius: side * 0.14))
             let x = name == "sidebar.left" ? 0.36 : 0.64
