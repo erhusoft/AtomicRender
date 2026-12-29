@@ -227,9 +227,13 @@ struct DrawingRaster {
     /// Draws all of it into `pixels`, `width` for each of the `height` rows: red, green, blue and alpha, in this order,
     /// the colors multiplied by their alpha.
     func draw(into pixels: UnsafeMutablePointer<UInt32>, bands: Int? = nil, workers: Int = Self.workers) {
-        guard width > 0, height > 0, !items.isEmpty else { return }
+        guard width > 0, height > 0 else { return }
+        if items.isEmpty {
+            pixels.update(repeating: 0, count: width * height)
+            return
+        }
         let workers = max(1, min(workers, ProcessInfo.processInfo.activeProcessorCount)), height = height
-        let count = max(1, min(bands ?? workers * 8, height / 16))
+        let count = max(1, min(bands ?? workers * 2, height / 64))
         // Pre-bin item indices into horizontal bands when there are many items, so each band only visits overlapping
         // items in exact painter's order instead of scanning all items `count` times.
         var bandBins: [[Int]] = []
@@ -335,6 +339,7 @@ private struct RasterBand: @unchecked Sendable {
     let masks: [RasterMask]
 
     func draw(_ rows: Range<Int>) {
+        (pixels + rows.lowerBound * width).update(repeating: 0, count: rows.count * width)
         var cells: UnsafeMutablePointer<Float>?
         defer { cells?.deallocate() }
         for item in items {
@@ -344,6 +349,7 @@ private struct RasterBand: @unchecked Sendable {
     }
 
     func draw(_ rows: Range<Int>, itemIndices: [Int]) {
+        (pixels + rows.lowerBound * width).update(repeating: 0, count: rows.count * width)
         guard !itemIndices.isEmpty else { return }
         var cells: UnsafeMutablePointer<Float>?
         defer { cells?.deallocate() }
@@ -681,13 +687,30 @@ private struct RasterBand: @unchecked Sendable {
     private static func mix(_ color: UInt32, over pixels: UnsafeMutablePointer<UInt32>, count: Int) {
         let rest = 255 - color >> 24
         guard rest > 0 else { return pixels.update(repeating: color, count: count) }
-        for index in 0..<count {
+        let color4 = SIMD4<UInt32>(repeating: color)
+        let rest4 = SIMD4<UInt32>(repeating: rest)
+        let half = SIMD4<UInt32>(repeating: 0x0080_0080)
+        let low = SIMD4<UInt32>(repeating: 0x00FF_00FF)
+        let high = SIMD4<UInt32>(repeating: 0xFF00_FF00)
+        var index = 0
+        while index + 4 <= count {
+            let ptr = UnsafeMutableRawPointer(pixels + index)
+            let old = ptr.loadUnaligned(as: SIMD4<UInt32>.self)
+            var even = (old & low) &* rest4 &+ half
+            even = ((even &+ ((even &>> 8) & low)) &>> 8) & low
+            var odd = ((old &>> 8) & low) &* rest4 &+ half
+            odd = (odd &+ ((odd &>> 8) & low)) & high
+            ptr.storeBytes(of: color4 &+ (even | odd), as: SIMD4<UInt32>.self)
+            index += 4
+        }
+        while index < count {
             let old = pixels[index]
             var even = (old & 0x00FF_00FF) &* rest &+ 0x0080_0080
             even = ((even &+ ((even >> 8) & 0x00FF_00FF)) >> 8) & 0x00FF_00FF
             var odd = ((old >> 8) & 0x00FF_00FF) &* rest &+ 0x0080_0080
             odd = (odd &+ ((odd >> 8) & 0x00FF_00FF)) & 0xFF00_FF00
             pixels[index] = color &+ (even | odd)
+            index += 1
         }
     }
 
@@ -743,12 +766,9 @@ final class RasterBufferPool: @unchecked Sendable {
         }
         lock.unlock()
         if let ptr = found {
-            ptr.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
             return ptr
         }
-        let ptr = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
-        ptr.initializeMemory(as: UInt8.self, repeating: 0, count: byteCount)
-        return ptr
+        return UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
     }
 
     func release(_ ptr: UnsafeMutableRawPointer, byteCount: Int) {

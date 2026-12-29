@@ -170,6 +170,20 @@ import CoreGraphics
         #expect(byte0 == 0 && byte2 == 255 && byte3 == 255)
     }
 
+    @Test func drawClearsUncoveredPixelsInDirtyBuffer() {
+        var raster = DrawingRaster(width: 16, height: 16)
+        raster.addShape(
+            [.move(.init(x: 2, y: 2)), .line(.init(x: 6, y: 2)), .line(.init(x: 6, y: 6)), .line(.init(x: 2, y: 6)), .close],
+            rule: .nonZero,
+            color: RasterColor(red: 0, green: 1, blue: 0, alpha: 1)
+        ) { $0 }
+        var pixels = [UInt32](repeating: 0xDEAD_BEEF, count: 16 * 16)
+        pixels.withUnsafeMutableBufferPointer { raster.draw(into: $0.baseAddress!, bands: 2, workers: 2) }
+        #expect(pixels[0] == 0)
+        #expect(pixels[15 * 16 + 15] == 0)
+        #expect(pixels[4 * 16 + 4] != 0 && pixels[4 * 16 + 4] != 0xDEAD_BEEF)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["RASTER_TIMES"] != nil)) func times() throws {
         func grown(_ commands: [RenderCommand]) -> [RenderCommand] { [.transform(.init(a: 2.15, d: 2.15))] + commands }
         for (name, commands) in [("565 lines", Self.lines(565)), ("565 lines + 768 dots", Self.lines(565) + Self.shapes(768, size: 1.5...4)),
