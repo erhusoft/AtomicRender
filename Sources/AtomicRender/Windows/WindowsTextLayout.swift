@@ -314,13 +314,13 @@ final class WindowsTextLayout: @unchecked Sendable {
         let text: RenderText
         let width, height: Int
     }
-    nonisolated(unsafe) private static var cache: [Key: WindowsTextLayout] = [:]
+    nonisolated(unsafe) private static var cache = BoundedTextLayoutCache<Key, WindowsTextLayout>(limit: 4096)
 
     /// `text` as it is drawn in a rectangle of that size (see `RenderTextLayout.placed`).
     static func placed(_ text: RenderText, width: Double, height: Double) -> WindowsTextLayout {
         let key = Key(text: text, width: Int((min(width, 1e6) * 8).rounded()), height: Int((min(height, 1e6) * 4).rounded()))
         lock.lock()
-        let known = cache[key]
+        let known = cache.value(for: key)
         lock.unlock()
         if let known { return known }
         let made: WindowsTextLayout
@@ -334,8 +334,7 @@ final class WindowsTextLayout: @unchecked Sendable {
             made = make(text, width: width)
         }
         lock.lock()
-        if cache.count >= 4096 { cache.removeAll(keepingCapacity: true) }
-        cache[key] = made
+        cache.insert(made, for: key)
         lock.unlock()
         return made
     }
@@ -500,3 +499,39 @@ extension RenderTextLines {
     }
 }
 #endif
+
+/// A bounded cache that evicts the least-recently-used half of its entries when full,
+/// avoiding full-cache flush latency spikes while keeping hot layouts warm.
+struct BoundedTextLayoutCache<Key: Hashable, Value> {
+    private var entries: [Key: (value: Value, stamp: UInt64)] = [:]
+    private var clock: UInt64 = 0
+    let limit: Int
+
+    init(limit: Int = 4096) {
+        self.limit = max(2, limit)
+    }
+
+    var count: Int { entries.count }
+
+    mutating func value(for key: Key) -> Value? {
+        guard let existing = entries[key] else { return nil }
+        clock &+= 1
+        entries[key] = (existing.value, clock)
+        return existing.value
+    }
+
+    mutating func insert(_ value: Value, for key: Key) {
+        clock &+= 1
+        if entries[key] == nil, entries.count >= limit {
+            let evictCount = max(1, entries.count / 2)
+            let stamps = entries.values.map(\.stamp).sorted()
+            let cutoff = stamps[evictCount - 1]
+            entries = entries.filter { $0.value.stamp > cutoff }
+        }
+        entries[key] = (value, clock)
+    }
+
+    mutating func removeAll(keepingCapacity: Bool = true) {
+        entries.removeAll(keepingCapacity: keepingCapacity)
+    }
+}
