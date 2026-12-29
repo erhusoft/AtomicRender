@@ -856,10 +856,10 @@ import ImageIO
 
     private static let controlBitmapCache = DrawingCache<ControlBitmapKey, CachedControlBitmap>(limit: 32 << 20)
 
-    /// Whether what a control draws in `rect` is kept as an image.
+    /// Whether what a control draws in `rect` is kept as an image. Rasterizing offscreen also keeps AppKit's
+    /// CoreUI bezels from distorting when drawn inside a rotated `CGContext` (e.g. `rotationEffect`).
     private static func isKept(_ rect: RenderRect, in context: CGContext) -> Bool {
-        abs(context.ctm.b) < 0.001 && abs(context.ctm.c) < 0.001 && rect.width > 0 && rect.height > 0
-            && rect.width <= 600 && rect.height <= 200
+        rect.width > 0 && rect.height > 0 && rect.width <= 600 && rect.height <= 200
     }
 
     /// Draws `control` with AppKit's own cells and controls, caching the rasterized bitmap by state and size
@@ -867,7 +867,10 @@ import ImageIO
     private func draw(_ control: RenderControl, in rect: RenderRect, context: CGContext) {
         guard rect.width > 0, rect.height > 0 else { return }
         let ctm = context.ctm
-        let scale = max(1.0, hypot(Double(ctm.a), Double(ctm.b)))
+        // AppKit/CoreUI only ships @1x and @2x macOS control assets; fractional scales like 1.3 or 1.6 distort
+        // button bezels (stretching height and shrinking width). Rasterize at integer 1x or 2x and let CG scale it.
+        let rawScale = hypot(Double(ctm.a), Double(ctm.b))
+        let scale = rawScale <= 1.05 ? 1.0 : 2.0
         if Self.isKept(rect, in: context) {
             let key = ControlBitmapKey(
                 control: control,
@@ -1040,7 +1043,9 @@ import ImageIO
                 stepper.appearance = appearance
                 stepper.controlSize = control.size.appKit
                 stepper.isEnabled = control.isEnabled
-                stepper.cell?.isHighlighted = control.isPressed
+                // AppKit's NSStepperCell.isHighlighted always highlights the bottom arrow regardless of which
+                // half was clicked; Stepper renders the exact pressed half overlay itself.
+                stepper.cell?.isHighlighted = false
                 view.addSubview(stepper)
                 defer { stepper.removeFromSuperview() }
                 context.saveGState()
