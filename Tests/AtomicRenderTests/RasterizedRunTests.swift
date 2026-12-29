@@ -154,6 +154,22 @@ import CoreGraphics
         #expect(images[0] == images[1] && images[0] == images[2])
     }
 
+    @Test func rasterUsesNativeBGRAPixelOrderOnMacOS() {
+        var raster = DrawingRaster(width: 4, height: 4)
+        raster.addShape(
+            [.move(.init(x: 0, y: 0)), .line(.init(x: 4, y: 0)), .line(.init(x: 4, y: 4)), .line(.init(x: 0, y: 4)), .close],
+            rule: .nonZero,
+            color: RasterColor(red: 1, green: 0.25, blue: 0, alpha: 1)
+        ) { $0 }
+        var pixels = [UInt32](repeating: 0, count: 16)
+        pixels.withUnsafeMutableBufferPointer { raster.draw(into: $0.baseAddress!, bands: 1, workers: 1) }
+        let pixel = pixels[5]
+        let byte0 = pixel & 0xFF
+        let byte2 = (pixel >> 16) & 0xFF
+        let byte3 = (pixel >> 24) & 0xFF
+        #expect(byte0 == 0 && byte2 == 255 && byte3 == 255)
+    }
+
     @Test(.enabled(if: ProcessInfo.processInfo.environment["RASTER_TIMES"] != nil)) func times() throws {
         func grown(_ commands: [RenderCommand]) -> [RenderCommand] { [.transform(.init(a: 2.15, d: 2.15))] + commands }
         for (name, commands) in [("565 lines", Self.lines(565)), ("565 lines + 768 dots", Self.lines(565) + Self.shapes(768, size: 1.5...4)),

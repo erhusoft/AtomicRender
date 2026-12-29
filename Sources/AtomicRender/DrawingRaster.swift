@@ -317,7 +317,11 @@ struct RasterColor: Hashable {
     fileprivate func covering(_ level: Int) -> UInt32 {
         let level = UInt32(level)
         func part(_ value: UInt32) -> UInt32 { (value &* level &+ 32768) >> 16 }
+        #if os(macOS)
+        return part(blue) | part(green) << 8 | part(red) << 16 | part(alpha) << 24
+        #else
         return part(red) | part(green) << 8 | part(blue) << 16 | part(alpha) << 24
+        #endif
     }
 }
 
