@@ -609,3 +609,210 @@ private extension RenderRect {
         return RenderRect(x: left, y: top, width: right - left, height: bottom - top)
     }
 }
+
+/// A transformed command subtree that can be promoted to its own composited layer while only its transform changes.
+public struct PromotedTransformSplit: Sendable {
+    public let back: RenderDisplayList
+    public let group: RenderDisplayList
+    public let front: RenderDisplayList
+    public let groupBounds: RenderRect
+    public let transform: RenderTransform
+    public let clipRect: RenderRect?
+}
+
+extension RenderDisplayList {
+    /// Finds a large `.save` + `.transform` ... `.restore` group whose inner commands are unchanged from `activeGroup`
+    /// or `previous` while its transform changed, so the host can composite it on a dedicated layer during gestures.
+    public func promotedTransform(
+        matching previous: RenderDisplayList?,
+        activeGroup: RenderDisplayList? = nil,
+        extent: @escaping RenderTextExtent = RenderText.extent(of:in:)
+    ) -> PromotedTransformSplit? {
+        guard commands.count >= 18 else { return nil }
+        let prevCommands = previous?.commands
+        let activeCommands = activeGroup?.commands
+
+        struct SavedScope {
+            let startIndex: Int
+            var transform: RenderTransform
+            var clip: RenderRect?
+            var nonSeparable: Bool
+        }
+
+        var stack: [SavedScope] = []
+        var currentTransform = RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0)
+        var currentClip: RenderRect?
+        var nonSeparableDepth = 0
+
+        func axisAlignedRect(of path: RenderPath) -> RenderRect? {
+            if let primitive = path.primitive {
+                switch primitive {
+                case .ellipse, .line: return nil
+                }
+            }
+            guard path.elements.count == 5,
+                  case let .move(p0) = path.elements[0],
+                  case let .line(p1) = path.elements[1],
+                  case let .line(p2) = path.elements[2],
+                  case let .line(p3) = path.elements[3],
+                  case .close = path.elements[4] else { return nil }
+            let xs = [p0.x, p1.x, p2.x, p3.x], ys = [p0.y, p1.y, p2.y, p3.y]
+            let minX = xs.min()!, maxX = xs.max()!, minY = ys.min()!, maxY = ys.max()!
+            for p in [p0, p1, p2, p3] {
+                let onX = abs(p.x - minX) < 1e-6 || abs(p.x - maxX) < 1e-6
+                let onY = abs(p.y - minY) < 1e-6 || abs(p.y - maxY) < 1e-6
+                if !onX || !onY { return nil }
+            }
+            return RenderRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        }
+
+        var i = 0
+        while i < commands.count {
+            let cmd = commands[i]
+            switch cmd {
+            case .save:
+                if nonSeparableDepth == 0, i + 1 < commands.count, case let .transform(localTransform) = commands[i + 1] {
+                    // Find matching .restore for this .save
+                    var depth = 1
+                    var end = i + 2
+                    var hasBlend = false
+                    while end < commands.count && depth > 0 {
+                        switch commands[end] {
+                        case .save: depth += 1
+                        case .restore: depth -= 1
+                        case .blend, .beginBlend: hasBlend = true
+                        default: break
+                        }
+                        if depth > 0 { end += 1 }
+                    }
+                    if depth == 0, !hasBlend, end - (i + 2) >= 16 {
+                        let innerSlice = commands[(i + 2)..<end]
+                        var matched = false
+                        if let activeCommands, innerSlice.elementsEqual(activeCommands) {
+                            matched = true
+                        } else if let prevCommands, end < prevCommands.count,
+                                  prevCommands[i] == .save,
+                                  case let .transform(oldTransform) = prevCommands[i + 1],
+                                  oldTransform != localTransform,
+                                  innerSlice.elementsEqual(prevCommands[(i + 2)..<end]) {
+                            matched = true
+                        }
+                        if matched {
+                            var place = RenderPlace(extent: extent)
+                            var bounds: RenderRect?
+                            for innerCmd in innerSlice {
+                                if let area = place.area(of: innerCmd) {
+                                    bounds = bounds?.union(area) ?? area
+                                }
+                                place.pass(innerCmd)
+                            }
+                            if let rawBounds = bounds {
+                                let groupBounds = rawBounds.insetBy(-2)
+                                if groupBounds.width > 0, groupBounds.height > 0,
+                                   groupBounds.width.isFinite, groupBounds.height.isFinite {
+                                    var backCommands = Array(commands[0..<i])
+                                    for _ in 0..<stack.count { backCommands.append(.restore) }
+
+                                    var frontCommands: [RenderCommand] = []
+                                    let tail = commands[(end + 1)...]
+                                    let tailHasDrawable = tail.contains { c in
+                                        switch c {
+                                        case .save, .restore, .transform, .clip, .clipAliased, .opacity, .endLayer, .endMask,
+                                             .endProjection, .endBlur, .endColorMatrix, .endFilter:
+                                            return false
+                                        default:
+                                            return true
+                                        }
+                                    }
+                                    if tailHasDrawable {
+                                        for scope in stack {
+                                            frontCommands.append(.save)
+                                            // Replay enclosing state from saved scope
+                                            if scope.startIndex + 1 < i {
+                                                // Collect state-changing commands between scope.startIndex and next scope
+                                            }
+                                        }
+                                        if stack.isEmpty {
+                                            frontCommands = Array(tail)
+                                        } else {
+                                            // Reconstruct enclosing non-drawable state commands cleanly
+                                            frontCommands = []
+                                            var openDepth = 0
+                                            for k in 0..<i {
+                                                let c = commands[k]
+                                                switch c {
+                                                case .save:
+                                                    openDepth += 1
+                                                    frontCommands.append(c)
+                                                case .restore:
+                                                    openDepth -= 1
+                                                    frontCommands.append(c)
+                                                case .transform, .clip, .clipAliased, .opacity:
+                                                    if openDepth > 0 { frontCommands.append(c) }
+                                                default:
+                                                    break
+                                                }
+                                            }
+                                            frontCommands.append(contentsOf: tail)
+                                        }
+                                    }
+                                    let totalTransform = localTransform.concatenating(currentTransform)
+                                    return PromotedTransformSplit(
+                                        back: RenderDisplayList(commands: backCommands),
+                                        group: RenderDisplayList(commands: Array(innerSlice)),
+                                        front: RenderDisplayList(commands: frontCommands),
+                                        groupBounds: groupBounds,
+                                        transform: totalTransform,
+                                        clipRect: currentClip
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+                stack.append(SavedScope(startIndex: i, transform: currentTransform, clip: currentClip, nonSeparable: false))
+            case .restore:
+                if let popped = stack.popLast() {
+                    currentTransform = popped.transform
+                    currentClip = popped.clip
+                    if popped.nonSeparable { nonSeparableDepth -= 1 }
+                }
+            case let .transform(t):
+                currentTransform = t.concatenating(currentTransform)
+            case let .clip(path, rule), let .clipAliased(path, rule):
+                if rule == .nonZero, currentTransform.b == 0, currentTransform.c == 0,
+                   let rect = axisAlignedRect(of: path) {
+                    let transformed = rect.applying(currentTransform)
+                    currentClip = currentClip?.intersection(transformed) ?? transformed
+                } else if !stack.isEmpty && !stack[stack.count - 1].nonSeparable {
+                    stack[stack.count - 1].nonSeparable = true
+                    nonSeparableDepth += 1
+                } else if stack.isEmpty {
+                    nonSeparableDepth += 1
+                }
+            case let .opacity(value):
+                if value < 1 {
+                    if !stack.isEmpty && !stack[stack.count - 1].nonSeparable {
+                        stack[stack.count - 1].nonSeparable = true
+                        nonSeparableDepth += 1
+                    } else if stack.isEmpty {
+                        nonSeparableDepth += 1
+                    }
+                }
+            case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix, .beginFilter:
+                nonSeparableDepth += 1
+            case .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter:
+                if nonSeparableDepth > 0 { nonSeparableDepth -= 1 }
+            case .blend:
+                if !stack.isEmpty && !stack[stack.count - 1].nonSeparable {
+                    stack[stack.count - 1].nonSeparable = true
+                    nonSeparableDepth += 1
+                }
+            default:
+                break
+            }
+            i += 1
+        }
+        return nil
+    }
+}
