@@ -228,5 +228,42 @@ import Darwin
             shown = next
         }
     }
+
+    @Test func promotedTransformBlocksOuterBlendAndClipToMask() {
+        let inner: [RenderCommand] = (0..<20).map { i in
+            square(Double(i * 6), 10, 5, red)
+        }
+        let t1 = RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0)
+        let t2 = RenderTransform(a: 1.5, b: 0, c: 0, d: 1.5, tx: 0, ty: 0)
+
+        // Depth-0 .blend must block promotion.
+        let blendPrev = RenderDisplayList(commands: [.blend(.multiply), .save, .transform(t1)] + inner + [.restore])
+        let blendNext = RenderDisplayList(commands: [.blend(.multiply), .save, .transform(t2)] + inner + [.restore])
+        #expect(blendNext.promotedTransform(matching: blendPrev) == nil)
+
+        // Outer .clipToMask must block promotion.
+        let mask = RenderDisplayList(commands: [square(0, 0, 100, red)])
+        let maskRect = RenderRect(x: 0, y: 0, width: 100, height: 100)
+        let maskPrev = RenderDisplayList(commands: [.save, .clipToMask(mask, bounds: maskRect), .save, .transform(t1)] + inner + [.restore, .restore])
+        let maskNext = RenderDisplayList(commands: [.save, .clipToMask(mask, bounds: maskRect), .save, .transform(t2)] + inner + [.restore, .restore])
+        #expect(maskNext.promotedTransform(matching: maskPrev) == nil)
+    }
+
+    @Test func promotedTransformPreservesDepthZeroStateInFrontCommands() throws {
+        let inner: [RenderCommand] = (0..<20).map { i in
+            square(Double(i * 6), 10, 5, red)
+        }
+        let outerShift = RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: 25, ty: 15)
+        let t1 = RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0)
+        let t2 = RenderTransform(a: 1.4, b: 0, c: 0, d: 1.4, tx: 0, ty: 0)
+        let frontSquare = square(5, 5, 10, blue)
+
+        let prev = RenderDisplayList(commands: [.transform(outerShift), .save, .transform(t1)] + inner + [.restore, frontSquare])
+        let next = RenderDisplayList(commands: [.transform(outerShift), .save, .transform(t2)] + inner + [.restore, frontSquare])
+        let split = try #require(next.promotedTransform(matching: prev))
+        #expect(split.front.commands == [.transform(outerShift), frontSquare])
+        #expect(split.transform.tx == 25 && split.transform.ty == 15)
+        #expect(split.transform.a == 1.4 && split.transform.d == 1.4)
+    }
 }
 #endif

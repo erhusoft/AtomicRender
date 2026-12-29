@@ -725,36 +725,18 @@ extension RenderDisplayList {
                                         }
                                     }
                                     if tailHasDrawable {
-                                        for scope in stack {
-                                            frontCommands.append(.save)
-                                            // Replay enclosing state from saved scope
-                                            if scope.startIndex + 1 < i {
-                                                // Collect state-changing commands between scope.startIndex and next scope
+                                        // Reconstruct enclosing state commands (including depth-0 transforms/clips)
+                                        // before appending the remaining tail commands.
+                                        for k in 0..<i {
+                                            let c = commands[k]
+                                            switch c {
+                                            case .save, .restore, .transform, .clip, .clipAliased, .opacity:
+                                                frontCommands.append(c)
+                                            default:
+                                                break
                                             }
                                         }
-                                        if stack.isEmpty {
-                                            frontCommands = Array(tail)
-                                        } else {
-                                            // Reconstruct enclosing non-drawable state commands cleanly
-                                            frontCommands = []
-                                            var openDepth = 0
-                                            for k in 0..<i {
-                                                let c = commands[k]
-                                                switch c {
-                                                case .save:
-                                                    openDepth += 1
-                                                    frontCommands.append(c)
-                                                case .restore:
-                                                    openDepth -= 1
-                                                    frontCommands.append(c)
-                                                case .transform, .clip, .clipAliased, .opacity:
-                                                    if openDepth > 0 { frontCommands.append(c) }
-                                                default:
-                                                    break
-                                                }
-                                            }
-                                            frontCommands.append(contentsOf: tail)
-                                        }
+                                        frontCommands.append(contentsOf: tail)
                                     }
                                     let totalTransform = localTransform.concatenating(currentTransform)
                                     return PromotedTransformSplit(
@@ -784,30 +766,40 @@ extension RenderDisplayList {
                    let rect = axisAlignedRect(of: path) {
                     let transformed = rect.applying(currentTransform)
                     currentClip = currentClip?.intersection(transformed) ?? transformed
-                } else if !stack.isEmpty && !stack[stack.count - 1].nonSeparable {
-                    stack[stack.count - 1].nonSeparable = true
-                    nonSeparableDepth += 1
-                } else if stack.isEmpty {
-                    nonSeparableDepth += 1
+                } else {
+                    if !stack.isEmpty {
+                        if !stack[stack.count - 1].nonSeparable {
+                            stack[stack.count - 1].nonSeparable = true
+                            nonSeparableDepth += 1
+                        }
+                    } else {
+                        nonSeparableDepth += 1
+                    }
                 }
             case let .opacity(value):
                 if value < 1 {
-                    if !stack.isEmpty && !stack[stack.count - 1].nonSeparable {
-                        stack[stack.count - 1].nonSeparable = true
-                        nonSeparableDepth += 1
-                    } else if stack.isEmpty {
+                    if !stack.isEmpty {
+                        if !stack[stack.count - 1].nonSeparable {
+                            stack[stack.count - 1].nonSeparable = true
+                            nonSeparableDepth += 1
+                        }
+                    } else {
                         nonSeparableDepth += 1
                     }
+                }
+            case .blend, .clipToMask:
+                if !stack.isEmpty {
+                    if !stack[stack.count - 1].nonSeparable {
+                        stack[stack.count - 1].nonSeparable = true
+                        nonSeparableDepth += 1
+                    }
+                } else {
+                    nonSeparableDepth += 1
                 }
             case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix, .beginFilter:
                 nonSeparableDepth += 1
             case .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter:
                 if nonSeparableDepth > 0 { nonSeparableDepth -= 1 }
-            case .blend:
-                if !stack.isEmpty && !stack[stack.count - 1].nonSeparable {
-                    stack[stack.count - 1].nonSeparable = true
-                    nonSeparableDepth += 1
-                }
             default:
                 break
             }
