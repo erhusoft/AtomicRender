@@ -6,32 +6,26 @@ import Foundation
 /// The pictures already decoded, by where they come from.
 enum WindowsImages {
     private static let lock = NSLock()
-    nonisolated(unsafe) private static var known: [RenderImage.Source: (image: D2DImage?, use: Int)] = [:]
-    nonisolated(unsafe) private static var bytes = 0
-    nonisolated(unsafe) private static var clock = 0
-    private static let most = 256 << 20
+    nonisolated(unsafe) private static var cache = WindowsImageCache<D2DImage>()
 
     static func image(for source: RenderImage.Source) -> D2DImage? {
         if case .bitmap(let bitmap) = source { return bitmap.native as? D2DImage }
         lock.lock()
-        defer { lock.unlock() }
-        clock += 1
-        if let found = known[source] {
-            known[source]!.use = clock
-            return found.image
+        if let cached = cache.lookup(source) {
+            lock.unlock()
+            return cached
         }
+        lock.unlock()
         let made: D2DImage? = switch source {
         case .encoded(let data): D2DImage(encoded: data)
         case .file(let url): (try? Data(contentsOf: url)).flatMap { D2DImage(encoded: $0) }
         case .named(let name, let path): file(name, path).flatMap { try? Data(contentsOf: $0) }.flatMap { D2DImage(encoded: $0) }
         case .bitmap, .systemSymbol: nil
         }
-        bytes += made.map { $0.width * $0.height * 4 } ?? 0
-        known[source] = (made, clock)
-        while bytes > most, known.count > 1, let oldest = known.min(by: { $0.value.use < $1.value.use }) {
-            bytes -= oldest.value.image.map { $0.width * $0.height * 4 } ?? 0
-            known[oldest.key] = nil
-        }
+        let cost = made.map { $0.width * $0.height * 4 } ?? 0
+        lock.lock()
+        cache.store(made, byteCount: cost, for: source)
+        lock.unlock()
         return made
     }
 
@@ -722,3 +716,46 @@ extension RenderBlendMode {
     }
 }
 #endif
+
+/// Caches decoded images by source with byte and entry-count budgets using LRU eviction.
+/// Transient `.file` load failures are not cached so files that appear or unlock later can load.
+struct WindowsImageCache<Image> {
+    private var known: [RenderImage.Source: (image: Image?, bytes: Int, use: Int)] = [:]
+    private var bytes = 0
+    private var clock = 0
+    let maxBytes: Int
+    let maxEntries: Int
+
+    init(maxBytes: Int = 256 << 20, maxEntries: Int = 2048) {
+        self.maxBytes = max(1, maxBytes)
+        self.maxEntries = max(1, maxEntries)
+    }
+
+    var count: Int { known.count }
+    var cachedBytes: Int { bytes }
+
+    /// Returns `.some(image)` on cache hit (where `image` may be `nil` for non-file decode failures),
+    /// or `.none` on cache miss.
+    mutating func lookup(_ source: RenderImage.Source) -> Image?? {
+        guard let found = known[source] else { return nil }
+        clock += 1
+        known[source] = (found.image, found.bytes, clock)
+        return .some(found.image)
+    }
+
+    mutating func store(_ image: Image?, byteCount: Int, for source: RenderImage.Source) {
+        if image == nil, case .file = source { return }
+        clock += 1
+        if let existing = known[source] {
+            bytes -= existing.bytes
+        }
+        let cost = image != nil ? max(0, byteCount) : 0
+        bytes += cost
+        known[source] = (image, cost, clock)
+        while (bytes > maxBytes || known.count > maxEntries), known.count > 1,
+              let oldest = known.min(by: { $0.value.use < $1.value.use }) {
+            bytes -= oldest.value.bytes
+            known[oldest.key] = nil
+        }
+    }
+}

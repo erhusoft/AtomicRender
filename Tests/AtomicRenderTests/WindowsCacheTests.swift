@@ -1,3 +1,4 @@
+import Foundation
 import Testing
 @testable import AtomicRender
 
@@ -21,5 +22,37 @@ struct WindowsCacheTests {
         #expect(cache.value(for: 4) == "four")
         #expect(cache.value(for: 1) == nil)
         #expect(cache.value(for: 2) == nil)
+    }
+
+    @Test func imageCacheDoesNotPermanentlyCacheFailedFileReads() {
+        var cache = WindowsImageCache<String>(maxBytes: 1024, maxEntries: 4)
+        let url = URL(fileURLWithPath: "/tmp/nonexistent-audit-test.png")
+        let source = RenderImage.Source.file(url)
+
+        // A failed file read should not be cached, allowing a subsequent load to succeed.
+        cache.store(nil, byteCount: 0, for: source)
+        #expect(cache.lookup(source) == nil)
+        #expect(cache.count == 0)
+
+        // Once the file becomes readable, the decoded image is cached normally.
+        cache.store("decoded-image", byteCount: 256, for: source)
+        #expect(cache.lookup(source) == .some("decoded-image"))
+        #expect(cache.cachedBytes == 256)
+    }
+
+    @Test func imageCacheBoundsEntryCountForNilDecodeResults() {
+        var cache = WindowsImageCache<String>(maxBytes: 1024, maxEntries: 2)
+        let first = RenderImage.Source.encoded(Data([1]))
+        let second = RenderImage.Source.encoded(Data([2]))
+        let third = RenderImage.Source.encoded(Data([3]))
+
+        cache.store(nil, byteCount: 0, for: first)
+        cache.store(nil, byteCount: 0, for: second)
+        cache.store(nil, byteCount: 0, for: third)
+
+        #expect(cache.count == 2)
+        #expect(cache.lookup(first) == nil)
+        #expect(cache.lookup(second) == .some(nil))
+        #expect(cache.lookup(third) == .some(nil))
     }
 }
