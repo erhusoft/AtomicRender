@@ -1,18 +1,6 @@
 #if os(macOS)
 import AppKit
 
-/// How large a system symbol is, and where in it something is drawn.
-public struct RenderSymbolMetrics: Sendable {
-    /// The size of its image, with the space it keeps around.
-    public let size: CGSize
-    /// How far below the top of the image the line that letters next to it stand on is.
-    public let baseline: Double
-    /// Where the outline is in the image.
-    public let ink: CGRect
-    /// The room the outline takes by itself, in whole pixels, and how far below its top the baseline is.
-    public let box: CGSize
-    public let boxBaseline: Double
-}
 
 extension RenderSymbolScale {
     var native: NSImage.SymbolScale {
