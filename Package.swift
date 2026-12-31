@@ -1,15 +1,16 @@
 // swift-tools-version: 6.0
 import PackageDescription
 
-// On the Mac it draws with the frameworks of the system, and on Windows with those that take their place.
+// On the Mac it draws with the frameworks of the system, and on Windows with those that take their place. Images are
+// decoded with AtomicGraphics on both.
 #if os(Windows)
 let platformPackages: [Package.Dependency] = [.package(path: "../AtomicGraphics"), .package(path: "../AtomicText")]
 let platformDependencies: [Target.Dependency] = [
     .product(name: "AtomicGraphics", package: "AtomicGraphics"), .product(name: "AtomicText", package: "AtomicText"),
 ]
 #else
-let platformPackages: [Package.Dependency] = []
-let platformDependencies: [Target.Dependency] = []
+let platformPackages: [Package.Dependency] = [.package(path: "../AtomicGraphics")]
+let platformDependencies: [Target.Dependency] = [.product(name: "AtomicGraphics", package: "AtomicGraphics")]
 #endif
 
 let package = Package(
