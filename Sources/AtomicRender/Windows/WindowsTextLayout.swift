@@ -1,4 +1,5 @@
 #if os(Windows)
+import AtomicGraphics
 import AtomicText
 import Foundation
 
@@ -357,10 +358,12 @@ private extension WindowsTextLayout.LineMetrics {
     }
 }
 
-/// What a text measures, kept while it is on screen (see `RenderTextMeasures`).
-public final class WindowsTextMeasures: @unchecked Sendable {
+/// What a text measures, kept while it is on screen: the same API as on the Mac, measured as `WindowsRenderer` draws.
+public final class RenderTextMeasures: @unchecked Sendable {
     public struct Measure: Sendable {
         public var width, height: Double
+        /// The room the text takes.
+        public var size: AtomicGraphics.CGSize { AtomicGraphics.CGSize(width: width, height: height) }
         /// How far below the top the first and the last lines of letters stand.
         public var baselines: (first: Double, last: Double)
         var widest: Double
@@ -422,7 +425,7 @@ public final class WindowsTextMeasures: @unchecked Sendable {
     public static func capHeight(of text: RenderText) -> Double { WindowsTextLayout.metrics(of: text).capHeight }
 
     /// The height of the line of a text field (see `NativeMacRenderer.fieldLineHeight(of:isIdeal:)`).
-    public static func fieldLineHeight(of text: RenderText, isIdeal: Bool) -> Double {
+    public static func fieldLineHeight(of text: RenderText, isIdeal: Bool = false) -> Double {
         if isIdeal {
             var letters = text
             letters.string = "Ag"
@@ -435,9 +438,9 @@ public final class WindowsTextMeasures: @unchecked Sendable {
     }
 
     private static let cacheLock = NSLock()
-    nonisolated(unsafe) private static var cache: [RenderText: WindowsTextMeasures] = [:]
+    nonisolated(unsafe) private static var cache: [RenderText: RenderTextMeasures] = [:]
 
-    public static func of(_ text: RenderText) -> WindowsTextMeasures {
+    public static func of(_ text: RenderText) -> RenderTextMeasures {
         // The color says nothing of the size.
         var text = text
         text.color = .black
@@ -445,7 +448,7 @@ public final class WindowsTextMeasures: @unchecked Sendable {
         let known = cache[text]
         cacheLock.unlock()
         if let known { return known }
-        let made = WindowsTextMeasures(text)
+        let made = RenderTextMeasures(text)
         cacheLock.lock()
         if cache.count >= 16384 { cache.removeAll(keepingCapacity: true) }
         cache[text] = made

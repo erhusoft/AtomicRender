@@ -1085,6 +1085,14 @@ public final class RenderTextMeasures: @unchecked Sendable {
     private static let cacheLock = NSLock()
     nonisolated(unsafe) private static var cache: [RenderText: RenderTextMeasures] = [:]
 
+    /// The height of the capital letters of the font of `text`.
+    nonisolated public static func capHeight(of text: RenderText) -> Double { NativeMacRenderer.capHeight(of: text) }
+
+    /// The height of the line of a text field (see `NativeMacRenderer.fieldLineHeight(of:isIdeal:)`).
+    nonisolated public static func fieldLineHeight(of text: RenderText, isIdeal: Bool = false) -> Double {
+        NativeMacRenderer.fieldLineHeight(of: text, isIdeal: isIdeal)
+    }
+
     public static func of(_ text: RenderText) -> RenderTextMeasures {
         var key = text
         key.color = .black
