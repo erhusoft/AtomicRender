@@ -1,0 +1,18 @@
+{
+ "images": [
+  {
+   "filename": "f.png",
+   "idiom": "universal",
+   "scale": "1x"
+  },
+  {
+   "filename": "f-mac.png",
+   "idiom": "mac",
+   "scale": "1x"
+  }
+ ],
+ "info": {
+  "author": "xcode",
+  "version": 1
+ }
+}

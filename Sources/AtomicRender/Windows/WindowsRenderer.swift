@@ -44,6 +44,8 @@ enum WindowsImages {
     private let imageResolver: ImageResolver?
     private var shown: RenderDisplayList?
     private var shownBounds = RenderRect(x: 0, y: 0, width: 0, height: 0), shownScale = 0.0
+    /// The pixels to the point of the frame being drawn.
+    private var drawingScale = 1.0
     private var cachedChanges: (base: UnsafeRawPointer?, count: Int, bounds: RenderRect, scale: Double, areas: [RenderRect])?
     private var currentPixelClip = RenderRect(x: 0, y: 0, width: 0, height: 0)
     /// Where the last frame was drawn again.
@@ -104,6 +106,7 @@ enum WindowsImages {
         }
         cachedChanges = nil
         paintedAreas = areas
+        drawingScale = scale
         shown = nil
         var failure: (any Error)?
         let skipPart = list.commands.count > 4000
@@ -130,6 +133,7 @@ enum WindowsImages {
         cachedChanges = nil
         guard width > 0, height > 0 else { throw RenderError.invalidBitmapSize }
         guard D2DCanvasBeginBitmap(canvas, UInt32(width), UInt32(height), scale) else { throw RenderError.bitmapCreationFailed }
+        drawingScale = scale
         currentPixelClip = RenderRect(x: 0, y: 0, width: Double(width), height: Double(height))
         var failure: (any Error)?
         do { try execute(list) } catch { failure = error }
@@ -596,7 +600,9 @@ enum WindowsImages {
             if case let .palette(colors) = mode, let first = colors.first { color = first }
             return drawSymbol(name, in: place, color: color, weight: image.symbolWeight ?? 400)
         }
-        guard let native = imageResolver?(image.source) ?? WindowsImages.image(for: image.source) else { return false }
+        // The image of an asset catalog is the file for this screen and appearance.
+        let source = AssetCatalogs.resolved(image.source, scale: drawingScale, isDark: image.isDark)
+        guard let native = imageResolver?(image.source) ?? WindowsImages.image(for: source) else { return false }
         let quality: Int32 = switch image.interpolation { case .nearest: 0; case .low: 1; case .medium, .high: 2 }
         let tint = image.tint.map { [$0.red, $0.green, $0.blue, $0.alpha] }
         func put(_ source: [Double]?, _ place: RenderRect) {

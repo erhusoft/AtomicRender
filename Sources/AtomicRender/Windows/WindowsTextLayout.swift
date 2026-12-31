@@ -260,9 +260,16 @@ final class WindowsTextLayout: @unchecked Sendable {
             return InlineImage(location: location, run: run, image: image, size: RenderPoint(x: metrics.width, y: metrics.height),
                                drop: metrics.height - metrics.baseline)
         }
-        guard let found = WindowsImages.image(for: given.source) else { return nil }
+        // One of an asset catalog has the size of its smallest scale, in points.
+        let natural: (width: Double, height: Double)
+        if case let .named(name, bundle) = given.source, let size = AssetCatalogs.imageSize(named: name, bundle: bundle) {
+            natural = size
+        } else {
+            guard let found = WindowsImages.image(for: given.source) else { return nil }
+            natural = (Double(found.width), Double(found.height))
+        }
         return InlineImage(location: location, run: run, image: RenderImage(source: given.source),
-                           size: RenderPoint(x: given.width ?? Double(found.width), y: given.height ?? Double(found.height)), drop: 0)
+                           size: RenderPoint(x: given.width ?? natural.width, y: given.height ?? natural.height), drop: 0)
     }
 
     // MARK: - Fitting
