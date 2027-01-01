@@ -10,7 +10,10 @@ let platformDependencies: [Target.Dependency] = [
 ]
 #else
 let platformPackages: [Package.Dependency] = [.package(path: "../AtomicGraphics")]
-let platformDependencies: [Target.Dependency] = [.product(name: "AtomicGraphics", package: "AtomicGraphics")]
+// Skia draws on the GPU of the Mac, when it is built (AtomicGraphics/Scripts/build-skia.sh).
+let platformDependencies: [Target.Dependency] = [
+    .product(name: "AtomicGraphics", package: "AtomicGraphics"), .product(name: "CSkia", package: "AtomicGraphics"),
+]
 #endif
 
 let package = Package(
