@@ -1390,18 +1390,19 @@ import ImageIO
     }
 
     /// The picture of `image` as it is drawn here in `rect` under `matrix`, and where it goes: `rect`, or the pixels a
-    /// symbol drawn for the very pixels it falls on takes, when `isExact`. Nil for what is drawn otherwise: symbols turned,
-    /// and symbols and named images this renderer is given.
-    func picture(of image: RenderImage, in rect: RenderRect, matrix: CGAffineTransform) -> (image: CGImage, place: RenderRect, isExact: Bool)? {
+    /// symbol drawn for the very pixels it falls on takes, when `isExact`; those of the target, after `matrix`, when it is
+    /// also `isInDevice`, as for symbols turned. Nil for symbols and named images this renderer is given.
+    func picture(of image: RenderImage, in rect: RenderRect, matrix: CGAffineTransform)
+        -> (image: CGImage, place: RenderRect, isExact: Bool, isInDevice: Bool)? {
         switch image.source {
         case .encoded, .file, .bitmap:
-            return (imageResolver?(image.source) ?? Self.decoded(image.source)).map { ($0, rect, false) }
+            return (imageResolver?(image.source) ?? Self.decoded(image.source)).map { ($0, rect, false, false) }
         case .named, .systemSymbol:
             guard imageResolver?(image.source) == nil else { return nil }
             if let (drawn, place, isInPixels) = Self.symbol(image, in: rect, matrix: matrix, resolvingColors: textColorResolver) {
-                return isInPixels ? nil : (drawn, place, true)
+                return (drawn, place, true, isInPixels)
             }
-            return resolve(image, size: rect, matrix: matrix).map { ($0, rect, false) }
+            return resolve(image, size: rect, matrix: matrix).map { ($0, rect, false, false) }
         }
     }
 

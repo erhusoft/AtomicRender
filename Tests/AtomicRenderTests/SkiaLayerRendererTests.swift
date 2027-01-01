@@ -606,6 +606,18 @@ struct SkiaLayerRendererTests {
             let apart = try imagePixels(image, in: rect)
             #expect(apart.drawnApart == 0 && apart.mean < 0.5 && apart.far == 0, "\(name): \(apart)")
         }
+        // Turned, they are drawn for the pixels they fall on, as CoreGraphics draws them.
+        for (name, image) in [("star", inked), ("hierarchical", layered)] {
+            for scale in [1.0, 2.0] {
+                let list = RenderDisplayList(commands: [.save, .transform(.init(a: 0.87, b: 0.5, c: -0.5, d: 0.87, tx: 40, ty: 2)),
+                                                        .image(image, in: .init(x: 10.3, y: 10.6, width: 30, height: 30)), .restore])
+                let (native, skia) = try pixels(list, width: 80, height: 64, scale: scale)
+                let apart = difference(native, skia)
+                let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+                _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: 80, height: 64), scale: scale)
+                #expect(renderer.drawnApart == 0 && apart.mean < 0.5 && apart.far == 0, "turned \(name) at \(scale)×: \(apart)")
+            }
+        }
     }
 
     /// The red of Display P3, in extended sRGB.

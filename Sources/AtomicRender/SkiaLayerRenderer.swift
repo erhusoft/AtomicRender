@@ -474,7 +474,12 @@ import QuartzCore
             }
             if laid.cut != nil { skb_restore(context) }
         case let .image(image, rect):
-            guard let (picture, place, width, height, isExact) = picture(of: image, in: rect) else { return false }
+            guard let (picture, place, width, height, isExact, isInDevice) = picture(of: image, in: rect) else { return false }
+            if isInDevice {
+                // Drawn already for the pixels of the target it falls on, turned as it is.
+                skb_image_draw(context, picture, Float(place.x), Float(place.y), Float(place.width), Float(place.height), Float(a))
+                return true
+            }
             // Symbols drawn for their very pixels are not smoothed again.
             let quality: Int32 = switch image.interpolation {
             case _ where isExact: 0
@@ -727,11 +732,11 @@ import QuartzCore
 
     /// The texture of the picture of `image` drawn in `rect`, put on the GPU the first time, where it goes, and its size.
     private func picture(of image: RenderImage, in rect: RenderRect)
-        -> (texture: Int32, place: RenderRect, width: Int, height: Int, isExact: Bool)? {
-        guard let (native, place, isExact) = typesetter.picture(of: image, in: rect, matrix: matrix) else { return nil }
+        -> (texture: Int32, place: RenderRect, width: Int, height: Int, isExact: Bool, isInDevice: Bool)? {
+        guard let (native, place, isExact, isInDevice) = typesetter.picture(of: image, in: rect, matrix: matrix) else { return nil }
         let width = native.width, height = native.height
         guard let texture = texture(of: native) else { return nil }
-        return (texture, place, width, height, isExact)
+        return (texture, place, width, height, isExact, isInDevice)
     }
 
     /// The texture of `native`, put on the GPU the first time.
