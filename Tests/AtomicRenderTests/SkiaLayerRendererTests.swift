@@ -297,6 +297,9 @@ struct SkiaLayerRendererTests {
         sliced.slices = .init(top: 8, left: 10, bottom: 8, right: 10, width: 40, height: 30, tiles: false)
         var tiled = sliced
         tiled.slices?.tiles = true
+        // Edges that are not whole pixels are cut in nine parts drawn apart.
+        var halves = bitmap
+        halves.slices = .init(top: 8.5, left: 10.5, bottom: 8, right: 10, width: 40, height: 30, tiles: false)
         var tintedTiles = tiled
         tintedTiles.tint = red
         var sharp = bitmap
@@ -304,8 +307,10 @@ struct SkiaLayerRendererTests {
         // Where they are drawn, larger than the picture: a picture of single pixels, the hardest to smooth alike.
         let cases: [(String, RenderImage, RenderRect, Double)] = [
             ("tinted", tinted, .init(x: 10, y: 8, width: 40, height: 30), 5),
-            ("sliced", sliced, .init(x: 4, y: 4, width: 82, height: 50), 5.5),
-            ("sliced small", sliced, .init(x: 4, y: 4, width: 14, height: 11), 5),
+            // Cut in nine in one go, which smooths only between two pixels.
+            ("sliced", sliced, .init(x: 4, y: 4, width: 82, height: 50), 8.5),
+            ("sliced small", sliced, .init(x: 4, y: 4, width: 14, height: 11), 8),
+            ("sliced at halves", halves, .init(x: 4, y: 4, width: 82, height: 50), 5.5),
             ("tiled", tiled, .init(x: 4, y: 4, width: 82, height: 50), 7.5),
             ("tinted tiles", tintedTiles, .init(x: 4, y: 4, width: 82, height: 50), 6),
             ("sharp", sharp, .init(x: 10.3, y: 8.6, width: 41.2, height: 30.5), 5.5),

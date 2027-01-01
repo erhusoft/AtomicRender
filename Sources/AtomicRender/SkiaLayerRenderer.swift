@@ -433,6 +433,18 @@ import QuartzCore
                 draw(nil, place, tile: nil)
                 return true
             }
+            // Cut in nine at whole pixels, as most are: in one go.
+            let scaleX = Double(width) / slices.width, scaleY = Double(height) / slices.height
+            let edges = [slices.left * scaleX, slices.top * scaleY, slices.right * scaleX, slices.bottom * scaleY]
+            if !slices.tiles, slices.width > 0, slices.height > 0, image.isAntialiased,
+               edges.allSatisfy({ $0 >= 1 && abs($0 - $0.rounded()) < 0.001 }),
+               edges[0] + edges[2] < Double(width), edges[1] + edges[3] < Double(height) {
+                let pixels = edges.map { Int32($0.rounded()) }
+                skb_image_draw_nine(context, picture, pixels[0], pixels[1], pixels[2], pixels[3], Float(place.x), Float(place.y),
+                                    Float(place.width), Float(place.height), Float(a), quality, Float(tint?.red ?? 0),
+                                    Float(tint?.green ?? 0), Float(tint?.blue ?? 0), Float(tint?.alpha ?? -1))
+                return true
+            }
             for part in NativeMacRenderer.parts(width: width, height: height, slices, size: CGSize(width: place.width, height: place.height)) {
                 draw(part.source, RenderRect(x: place.x + part.area.minX, y: place.y + part.area.minY,
                                              width: part.area.width, height: part.area.height), tile: part.tile)
