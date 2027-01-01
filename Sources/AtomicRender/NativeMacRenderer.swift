@@ -210,8 +210,8 @@ import ImageIO
                 var rect = rect
                 var given = imageResolver?(image.source)
                 var isInPixels = false
-                if given == nil, let drawn = Self.symbol(image, in: rect, context: context, resolvingColors: textColorResolver) { (given, rect, isInPixels) = drawn }
-                guard let native = given ?? resolve(image, size: rect, in: context) else {
+                if given == nil, let drawn = Self.symbol(image, in: rect, matrix: context.ctm, resolvingColors: textColorResolver) { (given, rect, isInPixels) = drawn }
+                guard let native = given ?? resolve(image, size: rect, matrix: context.ctm) else {
                     missingImage = true
                     continue
                 }
@@ -1312,13 +1312,24 @@ import ImageIO
         return layout(for: text, in: rect).glyphRuns
     }
 
-    /// The picture of a file, of data or of a bitmap, as it is drawn here; nil for other images.
-    func picture(of image: RenderImage) -> CGImage? {
+    /// The picture of `image` as it is drawn here in `rect` under `matrix`, and where it goes: `rect`, or the pixels a
+    /// symbol drawn for the very pixels it falls on takes, when `isExact`. Nil for what is drawn otherwise: symbols turned,
+    /// and symbols and named images this renderer is given.
+    func picture(of image: RenderImage, in rect: RenderRect, matrix: CGAffineTransform) -> (image: CGImage, place: RenderRect, isExact: Bool)? {
         switch image.source {
-        case .encoded, .file, .bitmap: imageResolver?(image.source) ?? Self.decoded(image.source)
-        case .named, .systemSymbol: nil
+        case .encoded, .file, .bitmap:
+            return (imageResolver?(image.source) ?? Self.decoded(image.source)).map { ($0, rect, false) }
+        case .named, .systemSymbol:
+            guard imageResolver?(image.source) == nil else { return nil }
+            if let (drawn, place, isInPixels) = Self.symbol(image, in: rect, matrix: matrix, resolvingColors: textColorResolver) {
+                return isInPixels ? nil : (drawn, place, true)
+            }
+            return resolve(image, size: rect, matrix: matrix).map { ($0, rect, false) }
         }
     }
+
+    /// `color` as this renderer draws it.
+    func resolved(_ color: RenderColor) -> RenderColor { textColorResolver(color) }
 
     /// So many texts.
     private static let textLayoutCache = DrawingCache<TextLayoutCacheKey, CachedTextLayout>(limit: 4096)
@@ -1360,9 +1371,18 @@ import ImageIO
         context.restoreGState()
     }
 
-    /// Draws an image in a rectangle whose origin is at its bottom, keeping or repeating the parts its slices say.
-    private static func draw(_ image: CGImage, _ slices: RenderImage.Slices?, in rect: CGRect, context: CGContext) {
-        guard let slices, slices.width > 0, slices.height > 0 else { return context.draw(image, in: rect) }
+    /// A part of an image cut in slices: the pixels it takes, where it goes from the upper left corner of the rectangle,
+    /// with y down, and the size of each tile when it repeats.
+    struct ImagePart {
+        var source: CGRect
+        var area: CGRect
+        var tile: CGSize?
+    }
+
+    /// The parts of an image of `width` by `height` pixels that fill a rectangle of `size`, keeping or repeating the
+    /// parts `slices` say.
+    static func parts(width: Int, height: Int, _ slices: RenderImage.Slices, size: CGSize) -> [ImagePart] {
+        guard slices.width > 0, slices.height > 0 else { return [] }
         /// Where each of the three parts of a side starts and ends, in the image and in the rectangle.
         func spans(_ first: Double, _ last: Double, natural: Double, length: Double) -> [(from: ClosedRange<Double>, to: ClosedRange<Double>)] {
             let start = min(max(first, 0), natural), end = max(natural - max(last, 0), start)
@@ -1372,30 +1392,44 @@ import ImageIO
             let low = start * scale, high = max(length - (natural - end) * scale, low)
             return [(0...start, 0...low), (start...end, low...high), (end...natural, high...length)]
         }
-        let columns = spans(slices.left, slices.right, natural: slices.width, length: rect.width)
-        let rows = spans(slices.top, slices.bottom, natural: slices.height, length: rect.height)
-        let scaleX = Double(image.width) / slices.width, scaleY = Double(image.height) / slices.height
+        let columns = spans(slices.left, slices.right, natural: slices.width, length: size.width)
+        let rows = spans(slices.top, slices.bottom, natural: slices.height, length: size.height)
+        let scaleX = Double(width) / slices.width, scaleY = Double(height) / slices.height
+        let whole = CGRect(x: 0, y: 0, width: width, height: height)
+        var parts: [ImagePart] = []
         for row in rows {
             for column in columns {
-                let source = CGRect(x: column.from.lowerBound * scaleX, y: row.from.lowerBound * scaleY,
-                                    width: (column.from.upperBound - column.from.lowerBound) * scaleX,
-                                    height: (row.from.upperBound - row.from.lowerBound) * scaleY)
-                let width = column.to.upperBound - column.to.lowerBound, height = row.to.upperBound - row.to.lowerBound
-                guard source.width > 0, source.height > 0, width > 0, height > 0,
-                      let part = image.cropping(to: source) else { continue }
-                // The rows of the image go down and the ones of the context up.
-                let area = CGRect(x: rect.minX + column.to.lowerBound, y: rect.maxY - row.to.upperBound,
-                                  width: width, height: height)
-                guard slices.tiles else { context.draw(part, in: area); continue }
-                let tile = CGSize(width: column.from.upperBound - column.from.lowerBound,
-                                  height: row.from.upperBound - row.from.lowerBound)
-                context.saveGState()
-                context.clip(to: area)
-                // The first tile is at the top left corner.
-                context.draw(part, in: CGRect(x: area.minX, y: area.maxY - tile.height, width: tile.width, height: tile.height),
-                             byTiling: true)
-                context.restoreGState()
+                let cut = CGRect(x: column.from.lowerBound * scaleX, y: row.from.lowerBound * scaleY,
+                                 width: (column.from.upperBound - column.from.lowerBound) * scaleX,
+                                 height: (row.from.upperBound - row.from.lowerBound) * scaleY)
+                let w = column.to.upperBound - column.to.lowerBound, h = row.to.upperBound - row.to.lowerBound
+                guard cut.width > 0, cut.height > 0, w > 0, h > 0 else { continue }
+                // Whole pixels, as a picture is cut.
+                let source = cut.integral.intersection(whole)
+                guard !source.isEmpty else { continue }
+                parts.append(ImagePart(source: source, area: CGRect(x: column.to.lowerBound, y: row.to.lowerBound, width: w, height: h),
+                                       tile: slices.tiles ? CGSize(width: column.from.upperBound - column.from.lowerBound,
+                                                                   height: row.from.upperBound - row.from.lowerBound) : nil))
             }
+        }
+        return parts
+    }
+
+    /// Draws an image in a rectangle whose origin is at its bottom, keeping or repeating the parts its slices say.
+    private static func draw(_ image: CGImage, _ slices: RenderImage.Slices?, in rect: CGRect, context: CGContext) {
+        guard let slices, slices.width > 0, slices.height > 0 else { return context.draw(image, in: rect) }
+        for part in parts(width: image.width, height: image.height, slices, size: rect.size) {
+            guard let cut = image.cropping(to: part.source) else { continue }
+            // The rows of the image go down and the ones of the context up.
+            let area = CGRect(x: rect.minX + part.area.minX, y: rect.maxY - part.area.maxY,
+                              width: part.area.width, height: part.area.height)
+            guard let tile = part.tile else { context.draw(cut, in: area); continue }
+            context.saveGState()
+            context.clip(to: area)
+            // The first tile is at the top left corner.
+            context.draw(cut, in: CGRect(x: area.minX, y: area.maxY - tile.height, width: tile.width, height: tile.height),
+                         byTiling: true)
+            context.restoreGState()
         }
     }
 
@@ -1414,6 +1448,13 @@ import ImageIO
     }
 
     private static let symbolImageCache = DrawingCache<SymbolCacheKey, CGImage>(limit: 16 << 20)
+
+    private struct NamedCacheKey: Hashable {
+        let name: String
+        let bundlePath: String?
+        let width, height, scaleX, scaleY: Int
+    }
+    private static let namedImageCache = DrawingCache<NamedCacheKey, CGImage>(limit: 16 << 20)
     private static let decodedImageCache = DrawingCache<RenderImage.Source, CGImage>(limit: 32 << 20)
 
     private struct OutlineKey: Hashable {
@@ -1427,13 +1468,12 @@ import ImageIO
 
     /// A symbol drawn for the very pixels it falls on, and where that image goes: in the space of the context, or in the
     /// pixels of the device for one that is turned.
-    private nonisolated static func symbol(_ image: RenderImage, in rect: RenderRect, context: CGContext,
+    private nonisolated static func symbol(_ image: RenderImage, in rect: RenderRect, matrix: CGAffineTransform,
                                            resolvingColors resolved: (RenderColor) -> RenderColor) -> (CGImage, RenderRect, isInPixels: Bool)? {
         guard let part = image.symbolInk, image.slices == nil,
               case let .systemSymbol(name, _, tint, mode) = image.source else { return nil }
         let ink = CGRect(x: rect.x + part.x * rect.width, y: rect.y + part.y * rect.height,
                          width: part.width * rect.width, height: part.height * rect.height)
-        let matrix = context.ctm
         let scale = CGSize(width: hypot(matrix.a, matrix.b), height: hypot(matrix.c, matrix.d))
         let pixels = CGSize(width: ink.width * scale.width, height: ink.height * scale.height)
         guard pixels.width > 0, pixels.height > 0, pixels.width < 4096, pixels.height < 4096 else { return nil }
@@ -1482,7 +1522,7 @@ import ImageIO
     /// Draws a symbol of colors already resolved in a rectangle whose y axis goes down.
     nonisolated static func draw(_ image: RenderImage, in rect: CGRect, in context: CGContext) {
         guard let (drawn, place, isInPixels) = symbol(image, in: RenderRect(x: rect.minX, y: rect.minY, width: rect.width, height: rect.height),
-                                                      context: context, resolvingColors: { $0 }) else { return }
+                                                      matrix: context.ctm, resolvingColors: { $0 }) else { return }
         context.saveGState()
         if isInPixels { context.concatenate(context.ctm.inverted()) }
         context.translateBy(x: place.x, y: place.y + place.height)
@@ -1512,8 +1552,7 @@ import ImageIO
         }
     }
 
-    private func resolve(_ image: RenderImage, size: RenderRect, in context: CGContext) -> CGImage? {
-        let ctm = context.ctm
+    private func resolve(_ image: RenderImage, size: RenderRect, matrix ctm: CGAffineTransform) -> CGImage? {
         let sx = max(1, hypot(ctm.a, ctm.b))
         let sy = max(1, hypot(ctm.c, ctm.d))
         let scale = NSAffineTransform()
@@ -1536,9 +1575,16 @@ import ImageIO
         case .encoded, .file, .bitmap:
             return Self.decoded(image.source)
         case let .named(name, bundlePath):
+            // Kept, so that what draws it again does not make it again.
+            let key = NamedCacheKey(name: name, bundlePath: bundlePath, width: Int((size.width * 4).rounded()),
+                                    height: Int((size.height * 4).rounded()), scaleX: Int((sx * 100).rounded()),
+                                    scaleY: Int((sy * 100).rounded()))
+            if let cached = Self.namedImageCache[key] { return cached }
             let bundle = bundlePath.flatMap(Bundle.init(path:)) ?? .main
             let image = bundle.image(forResource: NSImage.Name(name)) ?? NSImage(named: NSImage.Name(name))
-            return rasterized(image)
+            guard let cg = rasterized(image) else { return nil }
+            Self.namedImageCache.keep(cg, for: key, cost: cg.byteCount)
+            return cg
         case let .systemSymbol(name, pointSize, tint, mode):
             let resolvedTint = tint.map(textColorResolver)
             let key = SymbolCacheKey(

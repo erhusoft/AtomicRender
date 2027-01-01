@@ -268,6 +268,77 @@ struct SkiaLayerRendererTests {
         return (native, skia)
     }
 
+    /// How far apart two drawings are where either drew, and whether Skia drew all of it itself.
+    private func imagePixels(_ image: RenderImage, in rect: RenderRect, width: Int = 90, height: Int = 70)
+        throws -> (mean: Double, far: Double, drawnApart: Int) {
+        let list = RenderDisplayList(commands: [.opacity(0.9), .image(image, in: rect)])
+        let (native, skia) = try pixels(list, width: width, height: height, scale: 2)
+        var total = 0, far = 0, count = 0
+        for index in stride(from: 0, to: native.count, by: 4) where native[index + 3] != 0 || skia[index + 3] != 0 {
+            for part in 0..<4 {
+                let d = abs(Int(native[index + part]) - Int(skia[index + part]))
+                total += d
+                if d > 48 { far += 1 }
+            }
+            count += 4
+        }
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: width, height: height), scale: 2)
+        return (count == 0 ? 0 : Double(total) / Double(count), count == 0 ? 0 : Double(far) / Double(count), renderer.drawnApart)
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func tintedSlicedAndSharpPicturesAreDrawnAsCoreGraphicsDrawsThem() throws {
+        let native = try picture()
+        let bitmap = RenderImage(source: .bitmap(.init(native: native)))
+        var tinted = bitmap
+        tinted.tint = .init(red: 0.2, green: 0.4, blue: 0.9, alpha: 0.8)
+        var sliced = bitmap
+        sliced.slices = .init(top: 8, left: 10, bottom: 8, right: 10, width: 40, height: 30, tiles: false)
+        var tiled = sliced
+        tiled.slices?.tiles = true
+        var tintedTiles = tiled
+        tintedTiles.tint = red
+        var sharp = bitmap
+        sharp.isAntialiased = false
+        // Where they are drawn, larger than the picture: a picture of single pixels, the hardest to smooth alike.
+        let cases: [(String, RenderImage, RenderRect, Double)] = [
+            ("tinted", tinted, .init(x: 10, y: 8, width: 40, height: 30), 5),
+            ("sliced", sliced, .init(x: 4, y: 4, width: 82, height: 50), 5.5),
+            ("sliced small", sliced, .init(x: 4, y: 4, width: 14, height: 11), 5),
+            ("tiled", tiled, .init(x: 4, y: 4, width: 82, height: 50), 7.5),
+            ("tinted tiles", tintedTiles, .init(x: 4, y: 4, width: 82, height: 50), 6),
+            ("sharp", sharp, .init(x: 10.3, y: 8.6, width: 41.2, height: 30.5), 5.5),
+        ]
+        for (name, image, rect, limit) in cases {
+            let apart = try imagePixels(image, in: rect)
+            #expect(apart.drawnApart == 0 && apart.mean < limit && apart.far < 0.005, "\(name): \(apart)")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func symbolsAndNamedImagesAreDrawnAsCoreGraphicsDrawsThem() throws {
+        var star = RenderImage(source: .systemSymbol("star.fill", pointSize: 20, tint: blue))
+        var inked = star
+        inked.symbolInk = .init(x: 0.04, y: 0.05, width: 0.92, height: 0.9)
+        let layered = RenderImage(source: .systemSymbol("square.stack.3d.up.fill", pointSize: 24, tint: red, mode: .hierarchical))
+        let colored = RenderImage(source: .systemSymbol("person.crop.circle.badge.plus", pointSize: 24, tint: nil, mode: .multicolor))
+        var named = RenderImage(source: .named("NSActionTemplate", bundlePath: nil))
+        named.tint = .init(red: 0.1, green: 0.5, blue: 0.2)
+        star.symbolWeight = 700
+        let cases: [(String, RenderImage, RenderRect)] = [
+            ("star", star, .init(x: 10, y: 10, width: 24, height: 23)),
+            ("star, its very pixels", inked, .init(x: 10.3, y: 10.6, width: 24, height: 23)),
+            ("hierarchical", layered, .init(x: 40, y: 10, width: 30, height: 30)),
+            ("multicolor", colored, .init(x: 10, y: 36, width: 30, height: 28)),
+            ("named", named, .init(x: 50, y: 44, width: 16, height: 16)),
+        ]
+        for (name, image, rect) in cases {
+            let apart = try imagePixels(image, in: rect)
+            #expect(apart.drawnApart == 0 && apart.mean < 0.5 && apart.far == 0, "\(name): \(apart)")
+        }
+    }
+
     /// The red of Display P3, in extended sRGB.
     private let p3Red = RenderColor(red: 1.0931, green: -0.2267, blue: -0.1501)
 

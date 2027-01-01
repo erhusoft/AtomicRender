@@ -57,6 +57,8 @@ import QuartzCore
         var frame: Int
     }
     private var apart: [Apart] = []
+    /// How many runs of commands CoreGraphics draws for it, kept.
+    var drawnApart: Int { apart.count }
     /// What lays out text as CoreGraphics does, and decodes pictures.
     private lazy var typesetter = drawingApart()
     /// The fonts of Skia for the fonts of the runs, which are kept so that they are the same.
@@ -247,13 +249,9 @@ import QuartzCore
         case let .text(text, _):
             // The text that has more than letters is seen once it is laid out.
             return text.gradient == nil && !text.isUnderlined && !text.isStrikethrough
-        case let .image(image, _):
-            // Files, data and bitmaps, as they are; symbols, tints and slices are drawn apart.
-            guard image.tint == nil, image.slices == nil, image.symbolInk == nil, image.isAntialiased else { return false }
-            switch image.source {
-            case .encoded, .file, .bitmap: return true
-            case .named, .systemSymbol: return false
-            }
+        case .image:
+            // All of them; what it is given to draw for symbols and named images, or symbols turned, is drawn apart.
+            return true
         case .save, .restore, .transform, .clip, .clipAliased, .opacity, .endLayer:
             return true
         case .beginLayer:
@@ -413,10 +411,32 @@ import QuartzCore
             for run in laid.runs { draw(run, at: rect, alpha: a) }
             if laid.cut != nil { skb_restore(context) }
         case let .image(image, rect):
-            guard let picture = picture(of: image) else { return false }
-            let quality: Int32 = switch image.interpolation { case .nearest: 0; case .low: 1; case .medium: 2; case .high: 3 }
-            skb_image_draw_in(context, picture, Float(rect.x), Float(rect.y), Float(rect.width), Float(rect.height), Float(a),
-                              quality)
+            guard let (picture, place, width, height, isExact) = picture(of: image, in: rect) else { return false }
+            // Symbols drawn for their very pixels are not smoothed again.
+            let quality: Int32 = switch image.interpolation {
+            case _ where isExact: 0
+            case .nearest: 0
+            case .low: 1
+            case .medium: 2
+            case .high: 3
+            }
+            let tint = image.tint.map(typesetter.resolved)
+            func draw(_ source: CGRect?, _ area: RenderRect, tile: CGSize?) {
+                skb_image_draw_part(context, picture, Int32(source?.minX ?? 0), Int32(source?.minY ?? 0),
+                                    Int32(source?.width ?? 0), Int32(source?.height ?? 0),
+                                    Float(area.x), Float(area.y), Float(area.width), Float(area.height), Float(a), quality,
+                                    image.isAntialiased ? 1 : 0, Float(tint?.red ?? 0), Float(tint?.green ?? 0),
+                                    Float(tint?.blue ?? 0), Float(tint?.alpha ?? -1),
+                                    Float(tile?.width ?? 0), Float(tile?.height ?? 0))
+            }
+            guard let slices = image.slices, !isExact else {
+                draw(nil, place, tile: nil)
+                return true
+            }
+            for part in NativeMacRenderer.parts(width: width, height: height, slices, size: CGSize(width: place.width, height: place.height)) {
+                draw(part.source, RenderRect(x: place.x + part.area.minX, y: place.y + part.area.minY,
+                                             width: part.area.width, height: part.area.height), tile: part.tile)
+            }
         case .save:
             skb_save(context)
             alpha.append(a)
@@ -479,9 +499,17 @@ import QuartzCore
     /// The space of the bitmaps CoreGraphics draws for it, the one it draws in.
     private var drawingSpace: CGColorSpace { space == 1 ? Self.displayP3 : Self.sRGB }
 
-    /// The texture of the picture of `image`, put on the GPU the first time.
-    private func picture(of image: RenderImage) -> Int32? {
-        guard let native = typesetter.picture(of: image) else { return nil }
+    /// The texture of the picture of `image` drawn in `rect`, put on the GPU the first time, where it goes, and its size.
+    private func picture(of image: RenderImage, in rect: RenderRect)
+        -> (texture: Int32, place: RenderRect, width: Int, height: Int, isExact: Bool)? {
+        guard let (native, place, isExact) = typesetter.picture(of: image, in: rect, matrix: matrix) else { return nil }
+        let width = native.width, height = native.height
+        guard let texture = texture(of: native) else { return nil }
+        return (texture, place, width, height, isExact)
+    }
+
+    /// The texture of `native`, put on the GPU the first time.
+    private func texture(of native: CGImage) -> Int32? {
         let key = ObjectIdentifier(native)
         if let kept = pictures[key] {
             pictures[key]?.frame = frame
