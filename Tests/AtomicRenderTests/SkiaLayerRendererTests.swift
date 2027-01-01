@@ -283,6 +283,45 @@ struct SkiaLayerRendererTests {
     }
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func gradientsOverDecoratedLettersMatchCoreGraphics() throws {
+        let stops: [RenderGradientStop] = [.init(color: .init(red: 0.9, green: 0.1, blue: 0.2), location: 0),
+                                           .init(color: .init(red: 0.1, green: 0.3, blue: 0.95), location: 1)]
+        let linear = RenderTextGradient(.linearGradient(stops: stops, start: RenderPoint(x: 0, y: 0), end: RenderPoint(x: 1, y: 0)))
+        var underlined = RenderText("Underlined gjpqy gradient", fontSize: 16)
+        underlined.gradient = linear
+        underlined.isUnderlined = true
+        var ownUnderline = underlined
+        ownUnderline.underlineStyle = .init(pattern: .solid, color: .init(red: 0.1, green: 0.7, blue: 0.2))
+        var struck = RenderText("Struck through gradient", fontSize: 16)
+        struck.gradient = linear
+        struck.isStrikethrough = true
+        var ownStrike = struck
+        ownStrike.strikethroughStyle = .init(pattern: .dash, color: .init(red: 0.9, green: 0.5, blue: 0.0))
+        var mixed = RenderText("Plain gradient underlined and struck", fontSize: 15)
+        var bg = RenderTextRun(location: 6, length: 19)
+        bg.background = .init(red: 1, green: 0.92, blue: 0.6)
+        bg.gradient = linear
+        bg.isUnderlined = true
+        var struckPart = RenderTextRun(location: 26, length: 10)
+        struckPart.gradient = linear
+        struckPart.isStrikethrough = true
+        mixed.runs = [bg, struckPart]
+        let cases: [(String, RenderText, Double, Double)] = [
+            ("underlined", underlined, 240, 32),
+            ("own underline", ownUnderline, 240, 32),
+            ("struck", struck, 240, 32),
+            ("own strike", ownStrike, 240, 32),
+            ("mixed", mixed, 180, 56),
+        ]
+        for (name, text, width, height) in cases {
+            for (scale, mean) in [(1.0, 4.5), (2.0, 3.5)] {
+                let apart = try decoratedPixels(text, width: width, height: height, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < mean && apart.far < 0.04, "\(name) at \(scale)×: \(apart)")
+            }
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
     func dottedAndDashedLinesUnderLettersAreDrawnAsCoreTextDrawsThem() throws {
         var dotted = RenderText("Dotted under gjpqy", fontSize: 14)
         dotted.isUnderlined = true

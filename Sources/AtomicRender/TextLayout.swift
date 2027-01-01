@@ -397,11 +397,21 @@ struct RenderTextLayout {
         gradients.indices.compactMap { index in
             var bounds = CGRect.null
             for shown in lines {
-                for run in CTLineGetGlyphRuns(shown.line) as! [CTRun] where Look(run).gradient == index {
+                for run in CTLineGetGlyphRuns(shown.line) as! [CTRun] {
+                    let look = Look(run)
+                    guard look.gradient == index else { continue }
                     // Where its letters paint, in whole points and one more around them, the y axis up.
                     let ink = CTRunGetImageBounds(run, nil, CFRange(location: 0, length: 0))
-                    guard !ink.isEmpty, !ink.isInfinite else { continue }
-                    bounds = bounds.union(ink.offsetBy(dx: shown.origin.x, dy: -shown.origin.y).integral.insetBy(dx: -1, dy: -1))
+                    if !ink.isEmpty, !ink.isInfinite {
+                        bounds = bounds.union(ink.offsetBy(dx: shown.origin.x, dy: -shown.origin.y).integral.insetBy(dx: -1, dy: -1))
+                    }
+                    guard look.isUnderlined || isStruck(at: CTRunGetStringRange(run).location) else { continue }
+                    var place = CGPoint.zero
+                    CTRunGetPositions(run, CFRange(location: 0, length: 1), &place)
+                    let width = CTRunGetTypographicBounds(run, CFRange(location: 0, length: 0), nil, nil, nil)
+                    let runFont = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String] as? NSFont ?? font
+                    let height = look.isUnderlined ? runFont.underlineThickness - runFont.underlinePosition : 0
+                    bounds = bounds.union(CGRect(x: shown.origin.x + place.x, y: -shown.origin.y - height, width: width, height: height).integral)
                 }
             }
             guard !bounds.isNull, bounds.width > 0, bounds.height > 0 else { return nil }
@@ -421,6 +431,8 @@ struct RenderTextLayout {
         let rect: CGRect
         /// In extended sRGB, not premultiplied.
         let rgba: (Float, Float, Float, Float)
+        /// The gradient that colors this strip; -1 for its own color.
+        var gradient: Int = -1
     }
 
     /// `color` as red, green, blue and alpha of extended sRGB.
@@ -447,44 +459,71 @@ struct RenderTextLayout {
                                                Float(background.alpha))))
                 }
             }
-            func strike(_ style: RenderText.LineStyle?, _ color: CGColor, font: NSFont, x: Double, width: Double) {
-                let fill = Self.rgba(style?.color?.cgColor ?? color)
+            func strike(_ style: RenderText.LineStyle?, _ color: CGColor, ownGradient: Int, font: NSFont, x: Double, width: Double) {
+                let gradient = style?.color == nil ? ownGradient : -1
+                let fill = gradient < 0 ? Self.rgba(style?.color?.cgColor ?? color) : (Float(0), Float(0), Float(0), Float(1))
                 // The y axis goes up there.
                 for rect in strikeRects(style, font: font, x: x, width: width, baseline: -origin.y, scale: scale) {
                     strips.append(Strip(line: number, isUnder: false,
-                                        rect: CGRect(x: rect.minX, y: -rect.maxY, width: rect.width, height: rect.height), rgba: fill))
+                                        rect: CGRect(x: rect.minX, y: -rect.maxY, width: rect.width, height: rect.height),
+                                        rgba: fill, gradient: gradient))
                 }
             }
             for part in parts where part.run.isStrikethrough == true {
-                strike(part.run.strikethroughStyle, part.color, font: font(at: part.run.location), x: part.x, width: part.width)
+                strike(part.run.strikethroughStyle, part.color, ownGradient: part.gradient,
+                       font: font(at: part.run.location), x: part.x, width: part.width)
             }
             if text.isStrikethrough {
                 let lineWidth = CTLineGetTypographicBounds(shown.line, nil, nil, nil) - CTLineGetTrailingWhitespaceWidth(shown.line)
-                strike(text.strikethroughStyle, color, font: font, x: origin.x, width: lineWidth)
+                let own = text.gradient == nil || gradients.isEmpty ? -1 : 0
+                strike(text.strikethroughStyle, color, ownGradient: own, font: font, x: origin.x, width: lineWidth)
             }
         }
         return strips
     }
 
-    /// Line `number` of `lines` with letters of no color, for the lines under them alone, in the colors they have: CoreText
-    /// leaves room around the letters that go below them. Nil when it has none, or when it cannot be made again alike.
-    func underlines(of lines: Lines, line number: Int, color: CGColor) -> CTLine? {
+    /// The gradient passes (`-1` for plain / own-colored, `0...` for gradient-colored) that have underlines in `line`.
+    func underlineGradients(in line: CTLine) -> [Int] {
+        var found = Set<Int>()
+        for run in CTLineGetGlyphRuns(line) as! [CTRun] {
+            let look = Look(run)
+            guard look.isUnderlined else { continue }
+            found.insert(look.underlineColor != nil ? -1 : look.gradient)
+        }
+        return found.sorted()
+    }
+
+    /// Line `number` of `lines` with letters of no color, for the lines under them alone of `gradient` (`-1` for plain or
+    /// own-colored underlines, `0...` for those colored by that gradient in opaque black). Nil when it has none, or when it
+    /// cannot be made again alike.
+    func underlines(of lines: Lines, line number: Int, color: CGColor, gradient: Int = -1) -> CTLine? {
         let shown = lines[number]
         guard !shown.isTruncated else { return nil }
         let runs = CTLineGetGlyphRuns(shown.line) as! [CTRun]
-        guard runs.contains(where: { Look($0).isUnderlined }) else { return nil }
+        func matches(_ look: Look) -> Bool {
+            guard look.isUnderlined else { return false }
+            return gradient < 0 ? (look.gradient < 0 || look.underlineColor != nil) : (look.gradient == gradient && look.underlineColor == nil)
+        }
+        guard runs.contains(where: { matches(Look($0)) }) else { return nil }
         let range = CTLineGetStringRange(shown.line)
         guard shown.start >= 0, shown.start + range.length <= source.length else { return nil }
         let copy = NSMutableAttributedString(attributedString: source.attributedSubstring(from: NSRange(location: shown.start, length: range.length)))
         let all = NSRange(location: 0, length: copy.length)
         let clear = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0)
+        let black = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
         copy.removeAttribute(NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String), range: all)
         copy.addAttribute(NSAttributedString.Key(kCTForegroundColorAttributeName as String), value: clear, range: all)
         for run in runs {
             let look = Look(run), part = CTRunGetStringRange(run)
             guard look.isUnderlined else { continue }
-            copy.addAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), value: look.underlineColor ?? look.color ?? color,
-                              range: NSRange(location: part.location - range.location, length: part.length))
+            let local = NSRange(location: part.location - range.location, length: part.length)
+            if matches(look) {
+                let lineColor = gradient < 0 ? (look.underlineColor ?? look.color ?? color) : black
+                copy.addAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), value: lineColor, range: local)
+            } else {
+                copy.removeAttribute(NSAttributedString.Key(kCTUnderlineStyleAttributeName as String), range: local)
+                copy.removeAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), range: local)
+            }
         }
         let made = CTLineCreateWithAttributedString(copy)
         // The same letters in the same places, or nothing.
@@ -494,14 +533,13 @@ struct RenderTextLayout {
         return made
     }
 
-    /// The letters of `lines` as runs of glyphs, and the width the text is cut at; nil when the lines have more than
-    /// letters (backgrounds, lines under or through them, images, gradients) or letters set slanted or turned.
+    /// The letters of `lines` as runs of glyphs, and the width the text is cut at; nil when the lines have images or
+    /// letters set slanted or turned.
     /// Extended, so that the colors of wider gamuts are kept.
     private static let sRGB = CGColorSpace(name: CGColorSpace.extendedSRGB)!
 
     func glyphRuns(of lines: Lines, color: CGColor) -> (runs: [GlyphRun], cut: Double?)? {
-        // Gradients only over letters alone.
-        guard images.isEmpty, gradients.isEmpty || (decorations.isEmpty && !text.isUnderlined && !text.isStrikethrough) else { return nil }
+        guard images.isEmpty else { return nil }
         var runs: [GlyphRun] = []
         for (number, shown) in lines.enumerated() {
             for run in CTLineGetGlyphRuns(shown.line) as! [CTRun] {
@@ -509,8 +547,7 @@ struct RenderTextLayout {
                 guard count > 0 else { continue }
                 let look = Look(run)
                 let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String] as CFTypeRef?
-                guard CTRunGetTextMatrix(run).isIdentity, let font, CFGetTypeID(font) == CTFontGetTypeID(),
-                      gradients.isEmpty || !look.isUnderlined
+                guard CTRunGetTextMatrix(run).isIdentity, let font, CFGetTypeID(font) == CTFontGetTypeID()
                 else { return nil }
                 var glyphs = [CGGlyph](repeating: 0, count: count)
                 var places = [CGPoint](repeating: .zero, count: count)

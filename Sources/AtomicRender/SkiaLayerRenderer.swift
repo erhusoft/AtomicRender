@@ -556,28 +556,13 @@ import QuartzCore
                 if laid.cut != nil { skb_restore(context) }
                 return false
             }
-            if strips.isEmpty, underlines.isEmpty {
-                for run in laid.runs where run.gradient < 0 { draw(run, at: rect, alpha: a) }
-                // The letters of a gradient in black, and the gradient only where they are, as CoreGraphics does.
-                for fill in gradients {
-                    let area = fill.area.offsetBy(dx: rect.x, dy: rect.y)
-                    _ = run(.beginLayer(opacity: a, shadow: nil,
-                                        bounds: RenderRect(x: area.minX, y: area.minY, width: area.width, height: area.height)))
-                    for glyphs in laid.runs where glyphs.gradient == fill.index { draw(glyphs, at: rect, alpha: 1) }
-                    _ = run(.save)
-                    _ = run(.transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: rect.x, ty: rect.y)))
-                    skb_paint_in(context, 1)
-                    _ = run(.fill(.rect(RenderRect(x: fill.area.minX, y: fill.area.minY, width: fill.area.width, height: fill.area.height)),
-                                  paint: fill.paint))
-                    skb_blend(context, modes.last ?? Self.over)
-                    _ = run(.restore)
-                    _ = run(.endLayer)
-                }
-            } else {
-                // Line by line, the backgrounds, the letters, and the lines under and through them, as CoreGraphics does.
-                var runs = laid.runs[...], over = strips.filter { !$0.isUnder }[...], under = strips.filter(\.isUnder)[...]
-                var pictures = underlines[...]
-                let last = max(laid.runs.last?.line ?? 0, strips.last?.line ?? 0, underlines.last?.line ?? 0)
+            // Line by line: backgrounds, plain letters, plain/own-colored underlines, and plain/own-colored strikethroughs.
+            var runs = laid.runs.filter { $0.gradient < 0 }[...]
+            var under = strips.filter(\.isUnder)[...]
+            var over = strips.filter { !$0.isUnder && $0.gradient < 0 }[...]
+            var pictures = underlines.filter { $0.gradient < 0 }[...]
+            let last = max(runs.last?.line ?? -1, under.last?.line ?? -1, over.last?.line ?? -1, pictures.last?.line ?? -1)
+            if last >= 0 {
                 for line in 0...last {
                     while let strip = under.first, strip.line == line { fill(strip, at: rect, alpha: a); under.removeFirst() }
                     while let run = runs.first, run.line == line { draw(run, at: rect, alpha: a); runs.removeFirst() }
@@ -592,6 +577,29 @@ import QuartzCore
                     }
                     while let strip = over.first, strip.line == line { fill(strip, at: rect, alpha: a); over.removeFirst() }
                 }
+            }
+            // The letters (and gradient-colored underlines/strikethroughs) in black, and the gradient only where they are.
+            for fill in gradients {
+                let area = fill.area.offsetBy(dx: rect.x, dy: rect.y)
+                _ = run(.beginLayer(opacity: a, shadow: nil,
+                                    bounds: RenderRect(x: area.minX, y: area.minY, width: area.width, height: area.height)))
+                for glyphs in laid.runs where glyphs.gradient == fill.index { draw(glyphs, at: rect, alpha: 1) }
+                for underline in underlines where underline.gradient == fill.index {
+                    if let texture = texture(of: underline.image) {
+                        let place = underline.place
+                        skb_image_draw_part(context, texture, 0, 0, 0, 0, Float(place.x), Float(place.y), Float(place.width),
+                                            Float(place.height), 1, 0, 1, 0, 0, 0, -1, 0, 0)
+                    }
+                }
+                for strip in strips where !strip.isUnder && strip.gradient == fill.index { self.fill(strip, at: rect, alpha: 1) }
+                _ = run(.save)
+                _ = run(.transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: rect.x, ty: rect.y)))
+                skb_paint_in(context, 1)
+                _ = run(.fill(.rect(RenderRect(x: fill.area.minX, y: fill.area.minY, width: fill.area.width, height: fill.area.height)),
+                              paint: fill.paint))
+                skb_blend(context, modes.last ?? Self.over)
+                _ = run(.restore)
+                _ = run(.endLayer)
             }
             if laid.cut != nil { skb_restore(context) }
         case let .image(image, rect):
