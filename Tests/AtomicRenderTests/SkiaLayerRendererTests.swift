@@ -397,6 +397,22 @@ struct SkiaLayerRendererTests {
             let apart = try effectPixels([.beginMask(mask, bounds: area)] + shapes + [.endMask], scale: scale)
             #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "mask at \(scale)×: \(apart)")
         }
+        // One shape, drawn as a clip: opaque, translucent, and in a group that mixes.
+        let rounded = RenderDisplayList(commands: [.fill(.roundedRect(.init(x: 5, y: 5, width: 80, height: 50), radius: 14),
+                                                          paint: .color(.init(red: 0, green: 0, blue: 0)))])
+        let faint = RenderDisplayList(commands: [.fill(.ellipse(in: .init(x: 5, y: 5, width: 80, height: 60)),
+                                                        paint: .color(.init(red: 1, green: 1, blue: 1, alpha: 0.5)))])
+        let cases: [(String, [RenderCommand])] = [
+            ("rounded", [.beginMask(rounded, bounds: area)] + shapes + [.endMask]),
+            ("faint", [.beginMask(faint, bounds: area)] + shapes + [.endMask]),
+            ("faded and mixed", [.save, .opacity(0.7), .blend(.multiply), .beginMask(rounded, bounds: area)] + shapes + [.endMask, .restore]),
+        ]
+        for (name, commands) in cases {
+            for scale in [1.0, 2.0] {
+                let apart = try effectPixels(commands, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name) at \(scale)×: \(apart)")
+            }
+        }
     }
 
     /// A window of cards with shadows and texts, and a counter that reads `count`.

@@ -55,6 +55,8 @@ import QuartzCore
         case blur(sigma: Float)
         case colorMatrix([Float])
         case mask(RenderDisplayList, bounds: RenderRect)
+        /// A mask of one shape, drawn as a clip, in a layer when it is not opaque as a whole.
+        case shape(layered: Bool)
     }
     private var effects: [Effect] = []
     /// What was drawn apart, as a texture, with what it was drawn from.
@@ -536,6 +538,19 @@ import QuartzCore
             else { return false }
             effects.append(.colorMatrix([change.r, change.g, change.b, change.a].flatMap { $0.map(Float.init) }))
             open()
+        case let .beginMask(mask, bounds) where mask.commands.count == 1:
+            guard case let .fill(path, .color(color), rule) = mask.commands[0] else { fallthrough }
+            // What one shape lets through is what it covers, as much as it is opaque.
+            let opacity = a * color.alpha, mode = modes.last ?? Self.over
+            skb_save(context)
+            skb_concat(context, 1, 0, 0, 1, bounds.x, bounds.y)
+            build(path)
+            skb_clip(context, rule == .evenOdd ? 1 : 0, 1)
+            skb_concat(context, 1, 0, 0, 1, -bounds.x, -bounds.y)
+            let layered = opacity < 1 || mode != Self.over
+            if layered { skb_save_layer(context, Float(opacity), 0, 0, 0, 0) }
+            effects.append(.shape(layered: layered))
+            open()
         case let .beginMask(mask, bounds):
             guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0) != 0
             else { return false }
@@ -543,6 +558,12 @@ import QuartzCore
             open()
         case .endBlur, .endColorMatrix, .endMask:
             guard let effect = effects.popLast() else { return true }
+            if case let .shape(layered) = effect {
+                if layered { skb_restore(context) }
+                skb_restore(context)
+                close()
+                return true
+            }
             if case let .mask(mask, bounds) = effect {
                 // What is drawn stays as much as the mask is opaque, in the coordinates of its bounds.
                 skb_mask_begin(context)
@@ -557,7 +578,7 @@ import QuartzCore
             switch effect {
             case let .blur(sigma): skb_offscreen_end(context, sigma, nil, Float(alpha.last ?? 1), mode)
             case let .colorMatrix(rows): rows.withUnsafeBufferPointer { skb_offscreen_end(context, 0, $0.baseAddress, Float(alpha.last ?? 1), mode) }
-            case .mask: skb_offscreen_end(context, 0, nil, Float(alpha.last ?? 1), mode)
+            case .mask, .shape: skb_offscreen_end(context, 0, nil, Float(alpha.last ?? 1), mode)
             }
         case let .transform(t):
             skb_concat(context, t.a, t.b, t.c, t.d, t.tx, t.ty)
