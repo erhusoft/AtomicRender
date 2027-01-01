@@ -54,6 +54,7 @@ import QuartzCore
     private enum Effect {
         case blur(sigma: Float)
         case colorMatrix([Float])
+        case projection(RenderProjection, origin: RenderPoint)
         case mask(RenderDisplayList, bounds: RenderRect)
         /// A mask of one shape, drawn as a clip, in a layer when it is not opaque as a whole.
         case shape(layered: Bool)
@@ -273,7 +274,8 @@ import QuartzCore
             return true
         case let .blend(mode), let .beginBlend(mode):
             return skia(mode) != nil
-        case .beginBlur, .endBlur, .beginColorMatrix, .endColorMatrix, .beginMask, .endMask:
+        case .beginBlur, .endBlur, .beginColorMatrix, .endColorMatrix, .beginMask, .endMask, .beginProjection, .endProjection,
+             .clipToMask:
             return true
         default:
             return false
@@ -530,13 +532,30 @@ import QuartzCore
             // As many pixels as Core Image blurs by, with room for three times as many around.
             let pixels = max(0, radius) * max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d))
             guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
-                                      Float((pixels * 3).rounded(.up))) != 0 else { return false }
+                                      Float((pixels * 3).rounded(.up)), 1) != 0 else { return false }
             effects.append(.blur(sigma: Float(pixels)))
             open()
         case let .beginColorMatrix(change, bounds):
-            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0) != 0
+            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0, 1) != 0
             else { return false }
             effects.append(.colorMatrix([change.r, change.g, change.b, change.a].flatMap { $0.map(Float.init) }))
+            open()
+        case let .clipToMask(mask, bounds):
+            // The mask is drawn by itself over its pixels, and what it lets through is the clip.
+            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0, 1) != 0
+            else { return false }
+            open()
+            _ = run(.save)
+            _ = run(.transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: bounds.x, ty: bounds.y)))
+            draw(mask)
+            _ = run(.restore)
+            close()
+            skb_clip_mask_end(context)
+        case let .beginProjection(projection, bounds):
+            // Drawn flat, all of it, and then each corner taken where the projection puts it, as CoreGraphics does.
+            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0, 0) != 0
+            else { return false }
+            effects.append(.projection(projection, origin: RenderPoint(x: bounds.x, y: bounds.y)))
             open()
         case let .beginMask(mask, bounds) where mask.commands.count == 1:
             guard case let .fill(path, .color(color), rule) = mask.commands[0] else { fallthrough }
@@ -552,11 +571,11 @@ import QuartzCore
             effects.append(.shape(layered: layered))
             open()
         case let .beginMask(mask, bounds):
-            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0) != 0
+            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0, 1) != 0
             else { return false }
             effects.append(.mask(mask, bounds: bounds))
             open()
-        case .endBlur, .endColorMatrix, .endMask:
+        case .endBlur, .endColorMatrix, .endMask, .endProjection:
             guard let effect = effects.popLast() else { return true }
             if case let .shape(layered) = effect {
                 if layered { skb_restore(context) }
@@ -579,6 +598,12 @@ import QuartzCore
             case let .blur(sigma): skb_offscreen_end(context, sigma, nil, Float(alpha.last ?? 1), mode)
             case let .colorMatrix(rows): rows.withUnsafeBufferPointer { skb_offscreen_end(context, 0, $0.baseAddress, Float(alpha.last ?? 1), mode) }
             case .mask, .shape: skb_offscreen_end(context, 0, nil, Float(alpha.last ?? 1), mode)
+            case let .projection(p, origin):
+                let t = p.affine
+                [t.a, t.b, t.c, t.d, t.tx, t.ty].withUnsafeBufferPointer {
+                    skb_offscreen_end_projected(context, $0.baseAddress, p.xPerspective, p.yPerspective, p.depth, origin.x, origin.y,
+                                                Float(alpha.last ?? 1), mode)
+                }
             }
         case let .transform(t):
             skb_concat(context, t.a, t.b, t.c, t.d, t.tx, t.ty)
@@ -625,7 +650,7 @@ import QuartzCore
         skb_blend(context, modes.last ?? Self.over)
     }
 
-    /// How Skia numbers `mode`; nil for what it does not have.
+    /// How Skia numbers `mode`, with plus darker, which it does not have, as 100.
     private static func skia(_ mode: RenderBlendMode) -> Int32? {
         switch mode {
         case .clear: 0
@@ -655,7 +680,7 @@ import QuartzCore
         case .saturation: 26
         case .color: 27
         case .luminosity: 28
-        case .plusDarker: nil
+        case .plusDarker: 100
         }
     }
 

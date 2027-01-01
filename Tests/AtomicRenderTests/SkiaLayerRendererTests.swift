@@ -356,7 +356,7 @@ struct SkiaLayerRendererTests {
         let modes: [RenderBlendMode] = [.multiply, .screen, .overlay, .darken, .lighten, .colorDodge, .colorBurn, .softLight,
                                         .hardLight, .difference, .exclusion, .hue, .saturation, .color, .luminosity, .sourceAtop,
                                         .destinationOver, .destinationOut, .plusLighter, .sourceIn, .sourceOut, .destinationIn,
-                                        .destinationAtop, .xor, .copy, .clear]
+                                        .destinationAtop, .xor, .copy, .clear, .plusDarker]
         for mode in modes {
             let each = try effectPixels([.save, .blend(mode)] + shapes + [.restore])
             #expect(each.drawnApart == 0 && each.mean < 2 && each.far < 0.01, "\(mode), each: \(each)")
@@ -372,7 +372,7 @@ struct SkiaLayerRendererTests {
         let cases: [(RenderBlendMode, Double, Double, Double)] = [
             (.colorBurn, 0.6, 0.3, 0.5), (.colorBurn, 0.6, 0.35, 0.5), (.colorBurn, 0.8, 0, 0.25), (.colorBurn, 0.6, 0.4, 0.75),
             (.colorBurn, 1, 0, 0.5), (.colorDodge, 0.6, 0.5, 0.5), (.colorDodge, 0.3, 0.9, 0.5), (.colorDodge, 0, 1, 0.5),
-            (.colorDodge, 0.5, 0.3, 0.75),
+            (.colorDodge, 0.5, 0.3, 0.75), (.plusDarker, 0.6, 0.5, 0.5), (.plusDarker, 0.9, 0.8, 0.3), (.plusDarker, 0.2, 0.1, 1),
         ]
         for (mode, behind, drawn, opacity) in cases {
             let list = RenderDisplayList(commands: [
@@ -383,6 +383,52 @@ struct SkiaLayerRendererTests {
             ])
             let (native, skia) = try pixels(list, width: 4, height: 4, scale: 1)
             #expect(abs(Int(native[20]) - Int(skia[20])) <= 2, "\(mode) of \(drawn) at \(opacity) over \(behind): \(native[20]) and \(skia[20])")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func clipsToMasksLetThroughAsCoreGraphicsLets() throws {
+        let area = RenderRect(x: 15, y: 8, width: 90, height: 60)
+        let mask = RenderDisplayList(commands: [
+            .fill(.ellipse(in: .init(x: 0, y: 0, width: 70, height: 50)), paint: .color(.init(red: 0, green: 0, blue: 0, alpha: 0.7))),
+            .text(.init("Clip", fontSize: 26), in: .init(x: 30, y: 25, width: 60, height: 32)),
+        ])
+        let cases: [(String, [RenderCommand])] = [
+            ("clipped", [.save, .clipToMask(mask, bounds: area)] + shapes + [.restore]),
+            // The clip goes at the restore, and it is turned with what is drawn.
+            ("restored", [.save, .clipToMask(mask, bounds: area)] + shapes + [.restore] + shapes),
+            ("turned", [.save, .transform(.init(a: 0.9, b: 0.3, c: -0.3, d: 0.9, tx: 20, ty: -10)), .clipToMask(mask, bounds: area)]
+                + shapes + [.restore]),
+        ]
+        for (name, commands) in cases {
+            for scale in [1.0, 2.0] {
+                let apart = try effectPixels(commands, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name) at \(scale)×: \(apart)")
+            }
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func projectionsAreDrawnAsCoreImageBendsThem() throws {
+        let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
+        // Turned about the vertical and the horizontal middle, with the far side smaller.
+        let aboutY = RenderProjection(affine: RenderTransform(a: 0.8, b: 0, c: 0, d: 1, tx: 10, ty: 0), xPerspective: 0.002,
+                                      yPerspective: 0)
+        let aboutX = RenderProjection(affine: RenderTransform(a: 1, b: 0.05, c: 0, d: 0.85, tx: 0, ty: 5), xPerspective: 0,
+                                      yPerspective: -0.003)
+        let cases: [(String, [RenderCommand])] = [
+            ("about y", [.beginProjection(aboutY, bounds: area)] + shapes + [.endProjection]),
+            ("about x", [.beginProjection(aboutX, bounds: area)] + shapes + [.endProjection]),
+            // What the clip would hide is projected too, and the clip cuts what is projected.
+            ("clipped", [.save, .clip(.rect(.init(x: 25, y: 15, width: 60, height: 40))), .beginProjection(aboutY, bounds: area)]
+                + shapes + [.endProjection, .restore]),
+            ("faded", [.opacity(0.6), .beginProjection(aboutX, bounds: area)] + shapes + [.endProjection]),
+        ]
+        for (name, commands) in cases {
+            for scale in [1.0, 2.0] {
+                let apart = try effectPixels(commands, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name) at \(scale)×: \(apart)")
+            }
         }
     }
 
