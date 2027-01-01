@@ -134,18 +134,60 @@ import QuartzCore
     private static func isDrawn(_ command: RenderCommand) -> Bool {
         switch command {
         case let .fill(_, paint, _), let .stroke(_, paint, _):
-            if case .color = paint { return true }
-            return false
+            return isDrawn(paint)
         case let .text(text, rect):
             return text.runs.isEmpty && (text.design == .default || text.design == .monospaced) && text.gradient == nil
                 && text.width == 0 && text.kerning == 0 && !text.isUnderlined && !text.isStrikethrough
                 && !text.lowercaseSmallCaps && !text.uppercaseSmallCaps && rect.height < text.fontSize * 1.9
         case .save, .restore, .transform, .clip, .clipAliased, .opacity, .endLayer:
             return true
-        case let .beginLayer(_, shadow, _):
-            return shadow == nil
+        case .beginLayer:
+            return true
         default:
             return false
+        }
+    }
+
+    /// Whether Skia paints `paint` itself: a color, or a gradient CoreGraphics would draw too.
+    private static func isDrawn(_ paint: RenderPaint) -> Bool {
+        func valid(_ stops: [RenderGradientStop]) -> Bool {
+            !stops.isEmpty && stops.allSatisfy { $0.location.isFinite && (0...1).contains($0.location) }
+                && zip(stops, stops.dropFirst()).allSatisfy { $0.location <= $1.location }
+        }
+        switch paint {
+        case .color: return true
+        case let .linearGradient(stops, _, _): return valid(stops)
+        case let .radialGradient(stops, _, start, end, heightScale):
+            return valid(stops) && start.isFinite && end.isFinite && start >= 0 && end > start && heightScale.isFinite
+                && heightScale > 0
+        case let .conicGradient(stops, _, angle): return valid(stops) && angle.isFinite
+        case .shader: return false
+        }
+    }
+
+    /// Makes the fills and strokes that follow paint the gradient `paint`, until `skb_shader_clear`.
+    private func setShader(_ paint: RenderPaint) {
+        func stops(_ stops: [RenderGradientStop], _ set: (UnsafePointer<Float>, UnsafePointer<Float>, Int32) -> Void) {
+            // One stop is its color all over.
+            let stops = stops.count == 1 ? [RenderGradientStop(color: stops[0].color, location: 0),
+                                            RenderGradientStop(color: stops[0].color, location: 1)] : stops
+            let colors = stops.flatMap { [Float($0.color.red), Float($0.color.green), Float($0.color.blue), Float($0.color.alpha)] }
+            let locations = stops.map { Float($0.location) }
+            colors.withUnsafeBufferPointer { c in
+                locations.withUnsafeBufferPointer { l in set(c.baseAddress!, l.baseAddress!, Int32(stops.count)) }
+            }
+        }
+        switch paint {
+        case let .linearGradient(list, start, end):
+            stops(list) { skb_shader_linear(context, Float(start.x), Float(start.y), Float(end.x), Float(end.y), $0, $1, $2) }
+        case let .radialGradient(list, center, start, end, heightScale):
+            stops(list) {
+                skb_shader_radial(context, Float(center.x), Float(center.y), Float(start), Float(end), Float(heightScale), $0, $1, $2)
+            }
+        case let .conicGradient(list, center, angle):
+            stops(list) { skb_shader_conic(context, Float(center.x), Float(center.y), Float(angle), $0, $1, $2) }
+        case .color, .shader:
+            break
         }
     }
 
@@ -242,14 +284,19 @@ import QuartzCore
         case let .fill(path, .color(c), rule):
             build(path)
             skb_fill(context, rule == .evenOdd ? 1 : 0, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
+        case let .fill(path, paint, rule):
+            build(path)
+            setShader(paint)
+            skb_fill(context, rule == .evenOdd ? 1 : 0, 0, 0, 0, Float(a))
+            skb_shader_clear(context)
+        case let .stroke(path, paint, style) where !Self.isColor(paint):
+            build(path)
+            setShader(paint)
+            stroke(style, 0, 0, 0, Float(a))
+            skb_shader_clear(context)
         case let .stroke(path, .color(c), style):
             build(path)
-            let dash = style.dash.map(Float.init)
-            let join: Int32 = style.lineJoin == .round ? 1 : style.lineJoin == .bevel ? 2 : 0
-            dash.withUnsafeBufferPointer { d in
-                skb_stroke(context, Float(style.width), Self.cap(style.lineCap), join, Float(style.miterLimit), d.baseAddress,
-                           Int32(d.count), Float(style.dashPhase), Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
-            }
+            stroke(style, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
         case let .text(text, rect):
             let weight = text.weight.map { w in Self.weights.min { abs($0.0 - w) < abs($1.0 - w) }!.1 } ?? (text.isBold ? 0.4 : 0)
             let align: Int32 = text.alignment == .center ? 1 : text.alignment == .trailing ? 2 : 0
@@ -283,7 +330,14 @@ import QuartzCore
             skb_clip(context, rule == .evenOdd ? 1 : 0, 0)
         case let .opacity(o):
             alpha[alpha.count - 1] = a * o
-        case let .beginLayer(opacity, _, _):
+        case let .beginLayer(opacity, shadow?, _):
+            // Its blur is a radius of CoreGraphics, twice the deviation of the Gaussian.
+            skb_save_layer_shadow(context, Float(opacity), Float(shadow.offset.x), Float(shadow.offset.y), Float(shadow.blur / 2),
+                                  Float(shadow.color.red), Float(shadow.color.green), Float(shadow.color.blue),
+                                  Float(shadow.color.alpha))
+            alpha.append(1)
+            matrices.append(matrix)
+        case let .beginLayer(opacity, nil, _):
             skb_save_layer(context, Float(opacity))
             alpha.append(1)
             matrices.append(matrix)
@@ -291,6 +345,21 @@ import QuartzCore
             return false
         }
         return true
+    }
+
+    private static func isColor(_ paint: RenderPaint) -> Bool {
+        if case .color = paint { return true }
+        return false
+    }
+
+    /// Strokes the path that is built in `style`, with the color or the shader that is set.
+    private func stroke(_ style: RenderStroke, _ r: Float, _ g: Float, _ b: Float, _ a: Float) {
+        let dash = style.dash.map(Float.init)
+        let join: Int32 = style.lineJoin == .round ? 1 : style.lineJoin == .bevel ? 2 : 0
+        dash.withUnsafeBufferPointer { d in
+            skb_stroke(context, Float(style.width), Self.cap(style.lineCap), join, Float(style.miterLimit), d.baseAddress,
+                       Int32(d.count), Float(style.dashPhase), r, g, b, a)
+        }
     }
 
     // MARK: What CoreGraphics draws apart

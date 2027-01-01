@@ -66,13 +66,82 @@ struct SkiaLayerRendererTests {
     func whatSkiaDoesNotDrawIsDrawnByCoreGraphicsInItsPlace() throws {
         let list = RenderDisplayList(commands: [
             .fill(.rect(.init(x: 0, y: 0, width: 100, height: 64)), paint: .color(.init(red: 1, green: 1, blue: 1))),
-            .fill(.rect(.init(x: 10, y: 10, width: 80, height: 40)), paint: .linearGradient(
-                stops: [.init(color: red, location: 0), .init(color: blue, location: 1)],
-                start: .init(x: 10, y: 10), end: .init(x: 90, y: 10))),
+            .beginBlur(radius: 3, bounds: .init(x: 0, y: 0, width: 100, height: 64)),
+            .fill(.rect(.init(x: 20, y: 16, width: 60, height: 30)), paint: .color(red)),
+            .endBlur,
         ])
         let (native, skia) = try pixels(list, width: 100, height: 64, scale: 2)
         let apart = difference(native, skia)
         #expect(apart.mean < 1 && apart.far == 0, "\(apart)")
+    }
+
+    private let stops: [RenderGradientStop] = [
+        .init(color: .init(red: 1, green: 0, blue: 0), location: 0),
+        .init(color: .init(red: 0, green: 1, blue: 0, alpha: 0.5), location: 0.4),
+        .init(color: .init(red: 0, green: 0, blue: 1), location: 1),
+    ]
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func gradientsArePaintedAsCoreGraphicsPaintsThem() throws {
+        let box = RenderPath.rect(.init(x: 4, y: 4, width: 92, height: 56))
+        let paints: [(String, RenderPaint, Double)] = [
+            ("linear", .linearGradient(stops: stops, start: .init(x: 20, y: 10), end: .init(x: 80, y: 50)), 1),
+            ("radial", .radialGradient(stops: stops, center: .init(x: 50, y: 32), startRadius: 4, endRadius: 30), 1),
+            ("elliptic", .radialGradient(stops: stops, center: .init(x: 50, y: 32), startRadius: 0, endRadius: 40,
+                                         heightScale: 0.5), 1),
+            // CoreGraphics has no conic gradient: it paints 360 wedges of one color each.
+            // Its wedges cover some pixels twice, so a translucent color would be more opaque there.
+            ("conic", .conicGradient(stops: stops.map { .init(color: .init(red: $0.color.red, green: $0.color.green,
+                                                                          blue: $0.color.blue), location: $0.location) },
+                                     center: .init(x: 50, y: 32), angle: 0.7), 3),
+        ]
+        for (name, paint, limit) in paints {
+            let (native, skia) = try pixels(RenderDisplayList(commands: [.fill(box, paint: paint)]), width: 100, height: 64, scale: 2)
+            let apart = difference(native, skia)
+            #expect(apart.mean < limit && apart.far < 0.002, "\(name): \(apart)")
+        }
+        let stroked = RenderDisplayList(commands: [
+            .opacity(0.7),
+            .stroke(.ellipse(in: .init(x: 10, y: 8, width: 80, height: 48)),
+                    paint: .linearGradient(stops: stops, start: .init(x: 10, y: 0), end: .init(x: 90, y: 0)),
+                    style: .init(width: 6)),
+        ])
+        let (native, skia) = try pixels(stroked, width: 100, height: 64, scale: 2)
+        let apart = difference(native, skia)
+        #expect(apart.mean < 1 && apart.far < 0.005, "stroke: \(apart)")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func aShadowFallsWhereCoreGraphicsCastsIt() throws {
+        for scale in [1.0, 2.0] {
+            let list = RenderDisplayList(commands: [
+                .fill(.rect(.init(x: 0, y: 0, width: 120, height: 80)), paint: .color(.white)),
+                .beginLayer(opacity: 0.9, shadow: RenderShadow(offset: .init(x: 6, y: 8), blur: 10,
+                                                               color: .init(red: 0, green: 0, blue: 0, alpha: 0.5))),
+                .fill(.roundedRect(.init(x: 20, y: 14, width: 60, height: 36), radius: 8), paint: .color(red)),
+                .endLayer,
+            ])
+            let (native, skia) = try pixels(list, width: 120, height: 80, scale: scale)
+            let apart = difference(native, skia)
+            #expect(apart.mean < 2 && apart.far < 0.002, "scale \(scale): \(apart)")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func aShadowTurnsAndGrowsWithWhatCastsIt() throws {
+        // A quarter turn, one and a half times as large.
+        let list = RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: 120, height: 100)), paint: .color(.white)),
+            .save,
+            .transform(.init(a: 0, b: 1.5, c: -1.5, d: 0, tx: 100, ty: 10)),
+            .beginLayer(shadow: RenderShadow(offset: .init(x: 4, y: 6), blur: 6, color: .init(red: 0, green: 0, blue: 0.4, alpha: 0.6))),
+            .fill(.rect(.init(x: 10, y: 10, width: 40, height: 24)), paint: .color(red)),
+            .endLayer,
+            .restore,
+        ])
+        let (native, skia) = try pixels(list, width: 120, height: 100, scale: 2)
+        let apart = difference(native, skia)
+        #expect(apart.mean < 2 && apart.far < 0.002, "\(apart)")
     }
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
