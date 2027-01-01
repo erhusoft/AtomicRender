@@ -47,6 +47,16 @@ import QuartzCore
     private var alpha: [Double] = [1]
     private var matrices: [CGAffineTransform] = []
     private var matrix = CGAffineTransform.identity
+    /// How what is drawn mixes with what is behind it in each open group, as Skia numbers it.
+    private var modes: [Int32] = [over]
+    private static let over: Int32 = 3
+    /// What is done with what is drawn in each surface of its own that is open, when it is put back.
+    private enum Effect {
+        case blur(sigma: Float)
+        case colorMatrix([Float])
+        case mask(RenderDisplayList, bounds: RenderRect)
+    }
+    private var effects: [Effect] = []
     /// What was drawn apart, as a texture, with what it was drawn from.
     private struct Apart {
         let commands: ArraySlice<RenderCommand>
@@ -169,6 +179,9 @@ import QuartzCore
             matrix = base
             matrices = []
             alpha = [1]
+            modes = [Self.over]
+            effects = []
+            skb_blend(context, Self.over)
         }
         if let areas, let first = areas.first {
             // All the areas at once: what draws in the box around them, when it is a small part of the list.
@@ -255,6 +268,10 @@ import QuartzCore
         case .save, .restore, .transform, .clip, .clipAliased, .opacity, .endLayer:
             return true
         case .beginLayer:
+            return true
+        case let .blend(mode), let .beginBlend(mode):
+            return skia(mode) != nil
+        case .beginBlur, .endBlur, .beginColorMatrix, .endColorMatrix, .beginMask, .endMask:
             return true
         default:
             return false
@@ -427,7 +444,7 @@ import QuartzCore
                     skb_paint_in(context, 1)
                     _ = run(.fill(.rect(RenderRect(x: fill.area.minX, y: fill.area.minY, width: fill.area.width, height: fill.area.height)),
                                   paint: fill.paint))
-                    skb_paint_in(context, 0)
+                    skb_blend(context, modes.last ?? Self.over)
                     _ = run(.restore)
                     _ = run(.endLayer)
                 }
@@ -495,10 +512,53 @@ import QuartzCore
             skb_save(context)
             alpha.append(a)
             matrices.append(matrix)
+            modes.append(modes.last ?? Self.over)
         case .restore, .endLayer:
             skb_restore(context)
-            if alpha.count > 1 { alpha.removeLast() }
-            if let last = matrices.popLast() { matrix = last }
+            close()
+        case let .blend(mode):
+            guard let mode = Self.skia(mode) else { return false }
+            modes[modes.count - 1] = mode
+            skb_blend(context, mode)
+        case let .beginBlend(mode):
+            guard let mode = Self.skia(mode) else { return false }
+            skb_save_layer_blend(context, Float(a), mode)
+            open()
+        case let .beginBlur(radius, bounds):
+            // As many pixels as Core Image blurs by, with room for three times as many around.
+            let pixels = max(0, radius) * max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d))
+            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
+                                      Float((pixels * 3).rounded(.up))) != 0 else { return false }
+            effects.append(.blur(sigma: Float(pixels)))
+            open()
+        case let .beginColorMatrix(change, bounds):
+            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0) != 0
+            else { return false }
+            effects.append(.colorMatrix([change.r, change.g, change.b, change.a].flatMap { $0.map(Float.init) }))
+            open()
+        case let .beginMask(mask, bounds):
+            guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height), 0) != 0
+            else { return false }
+            effects.append(.mask(mask, bounds: bounds))
+            open()
+        case .endBlur, .endColorMatrix, .endMask:
+            guard let effect = effects.popLast() else { return true }
+            if case let .mask(mask, bounds) = effect {
+                // What is drawn stays as much as the mask is opaque, in the coordinates of its bounds.
+                skb_mask_begin(context)
+                _ = run(.save)
+                _ = run(.transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: bounds.x, ty: bounds.y)))
+                draw(mask)
+                _ = run(.restore)
+                skb_restore(context)
+            }
+            close()
+            let mode = modes.last ?? Self.over
+            switch effect {
+            case let .blur(sigma): skb_offscreen_end(context, sigma, nil, Float(alpha.last ?? 1), mode)
+            case let .colorMatrix(rows): rows.withUnsafeBufferPointer { skb_offscreen_end(context, 0, $0.baseAddress, Float(alpha.last ?? 1), mode) }
+            case .mask: skb_offscreen_end(context, 0, nil, Float(alpha.last ?? 1), mode)
+            }
         case let .transform(t):
             skb_concat(context, t.a, t.b, t.c, t.d, t.tx, t.ty)
             matrix = CGAffineTransform(a: t.a, b: t.b, c: t.c, d: t.d, tx: t.tx, ty: t.ty).concatenating(matrix)
@@ -517,17 +577,65 @@ import QuartzCore
                                   Float(shadow.blur / 2),
                                   Float(shadow.color.red), Float(shadow.color.green), Float(shadow.color.blue),
                                   Float(shadow.color.alpha))
-            alpha.append(1)
-            matrices.append(matrix)
+            open()
         case let .beginLayer(opacity, nil, bounds):
             let (x, y, w, h) = layerBounds(bounds)
             skb_save_layer(context, Float(opacity), x, y, w, h)
-            alpha.append(1)
-            matrices.append(matrix)
+            open()
         default:
             return false
         }
         return true
+    }
+
+    /// Opens a group drawn apart and mixed as a whole: inside, drawings are opaque as they are, and mix over what is behind.
+    private func open() {
+        alpha.append(1)
+        matrices.append(matrix)
+        modes.append(Self.over)
+        skb_blend(context, Self.over)
+    }
+
+    /// Closes the last group, and mixes again as it did before.
+    private func close() {
+        if alpha.count > 1 { alpha.removeLast() }
+        if let last = matrices.popLast() { matrix = last }
+        if modes.count > 1 { modes.removeLast() }
+        skb_blend(context, modes.last ?? Self.over)
+    }
+
+    /// How Skia numbers `mode`; nil for what it does not have.
+    private static func skia(_ mode: RenderBlendMode) -> Int32? {
+        switch mode {
+        case .clear: 0
+        case .copy: 1
+        case .normal: 3
+        case .destinationOver: 4
+        case .sourceIn: 5
+        case .destinationIn: 6
+        case .sourceOut: 7
+        case .destinationOut: 8
+        case .sourceAtop: 9
+        case .destinationAtop: 10
+        case .xor: 11
+        case .plusLighter: 12
+        case .screen: 14
+        case .overlay: 15
+        case .darken: 16
+        case .lighten: 17
+        case .colorDodge: 18
+        case .colorBurn: 19
+        case .hardLight: 20
+        case .softLight: 21
+        case .difference: 22
+        case .exclusion: 23
+        case .multiply: 24
+        case .hue: 25
+        case .saturation: 26
+        case .color: 27
+        case .luminosity: 28
+        case .plusDarker: nil
+        }
     }
 
     /// Draws the glyphs of a run of a text in `rect`.

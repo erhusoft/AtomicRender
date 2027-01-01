@@ -68,9 +68,9 @@ struct SkiaLayerRendererTests {
     func whatSkiaDoesNotDrawIsDrawnByCoreGraphicsInItsPlace() throws {
         let list = RenderDisplayList(commands: [
             .fill(.rect(.init(x: 0, y: 0, width: 100, height: 64)), paint: .color(.init(red: 1, green: 1, blue: 1))),
-            .beginBlur(radius: 3, bounds: .init(x: 0, y: 0, width: 100, height: 64)),
-            .fill(.rect(.init(x: 20, y: 16, width: 60, height: 30)), paint: .color(red)),
-            .endBlur,
+            .beginFilter(.alphaThreshold(min: 0.5, max: 1, color: blue), bounds: .init(x: 0, y: 0, width: 100, height: 64)),
+            .fill(.ellipse(in: .init(x: 20, y: 16, width: 60, height: 30)), paint: .color(red)),
+            .endFilter,
         ])
         let (native, skia) = try pixels(list, width: 100, height: 64, scale: 2)
         let apart = difference(native, skia)
@@ -291,6 +291,111 @@ struct SkiaLayerRendererTests {
         for (name, text) in [("dotted", dotted), ("dashed", dashed)] {
             let apart = try decoratedPixels(text, width: 180, height: 30, scale: 2)
             #expect(apart.drawnApart == 0 && apart.mean < 3 && apart.far < 0.03, "\(name): \(apart)")
+        }
+    }
+
+    /// How far apart CoreGraphics and Skia draw `commands` over a backdrop of colors, and how many runs Skia drew apart.
+    private func effectPixels(_ commands: [RenderCommand], width: Int = 120, height: Int = 80,
+                              scale: Double = 2) throws -> (mean: Double, far: Double, drawnApart: Int) {
+        let backdrop: [RenderCommand] = [
+            .fill(.rect(.init(x: 0, y: 0, width: Double(width), height: Double(height))),
+                  paint: .linearGradient(stops: [.init(color: .init(red: 0.95, green: 0.9, blue: 0.3), location: 0),
+                                                 .init(color: .init(red: 0.2, green: 0.6, blue: 0.9), location: 1)],
+                                         start: .init(x: 0, y: 0), end: .init(x: Double(width), y: 0))),
+            .fill(.ellipse(in: .init(x: 10, y: 30, width: 40, height: 40)), paint: .color(.init(red: 0.9, green: 0.2, blue: 0.5, alpha: 0.8))),
+        ]
+        let list = RenderDisplayList(commands: backdrop + commands)
+        let (native, skia) = try pixels(list, width: width, height: height, scale: scale)
+        let apart = difference(native, skia)
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: width, height: height),
+                                   scale: scale)
+        return (apart.mean, apart.far, renderer.drawnApart)
+    }
+
+    /// Shapes of several colors, some of them translucent, and a line of text.
+    private var shapes: [RenderCommand] {
+        [.fill(.roundedRect(.init(x: 20, y: 10, width: 50, height: 34), radius: 8), paint: .color(red)),
+         .fill(.ellipse(in: .init(x: 55, y: 25, width: 40, height: 40)), paint: .color(.init(red: 0.1, green: 0.7, blue: 0.3, alpha: 0.7))),
+         .text(.init("Effects", fontSize: 15), in: .init(x: 24, y: 50, width: 80, height: 20))]
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func blursAreDrawnAsCoreImageBlurs() throws {
+        let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
+        let cases: [(String, [RenderCommand])] = [
+            ("blur", [.beginBlur(radius: 3, bounds: area)] + shapes + [.endBlur]),
+            ("wide blur", [.beginBlur(radius: 8, bounds: area)] + shapes + [.endBlur]),
+            // What the clip hides is blurred into what it shows, as far as the blur goes.
+            ("clipped", [.save, .clip(.rect(.init(x: 30, y: 20, width: 50, height: 30))), .beginBlur(radius: 4, bounds: area)]
+                + shapes + [.endBlur, .restore]),
+            ("faded", [.opacity(0.6), .beginBlur(radius: 2, bounds: area)] + shapes + [.endBlur]),
+        ]
+        for (name, commands) in cases {
+            for scale in [1.0, 2.0] {
+                let apart = try effectPixels(commands, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name) at \(scale)×: \(apart)")
+            }
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func colorMatricesRecolorAsCoreImageDoes() throws {
+        let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
+        let gray = RenderColorMatrix(r: [0.3, 0.59, 0.11, 0, 0], g: [0.3, 0.59, 0.11, 0, 0], b: [0.3, 0.59, 0.11, 0, 0], a: [0, 0, 0, 1, 0])
+        let brighter = RenderColorMatrix(r: [1, 0, 0, 0, 0.2], g: [0, 1, 0, 0, 0.2], b: [0, 0, 1, 0, 0.2], a: [0, 0, 0, 1, 0])
+        let faded = RenderColorMatrix(r: [0, 0, 1, 0, 0], g: [0, 1, 0, 0, 0], b: [1, 0, 0, 0, 0], a: [0, 0, 0, 0.5, 0])
+        for (name, matrix) in [("gray", gray), ("brighter", brighter), ("swapped and faded", faded)] {
+            let apart = try effectPixels([.beginColorMatrix(matrix, bounds: area)] + shapes + [.endColorMatrix])
+            #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name): \(apart)")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func blendModesMixAsCoreGraphicsMixes() throws {
+        let modes: [RenderBlendMode] = [.multiply, .screen, .overlay, .darken, .lighten, .colorDodge, .colorBurn, .softLight,
+                                        .hardLight, .difference, .exclusion, .hue, .saturation, .color, .luminosity, .sourceAtop,
+                                        .destinationOver, .destinationOut, .plusLighter, .sourceIn, .sourceOut, .destinationIn,
+                                        .destinationAtop, .xor, .copy, .clear]
+        for mode in modes {
+            let each = try effectPixels([.save, .blend(mode)] + shapes + [.restore])
+            #expect(each.drawnApart == 0 && each.mean < 2 && each.far < 0.01, "\(mode), each: \(each)")
+            let whole = try effectPixels([.opacity(0.8), .beginBlend(mode)] + shapes + [.endLayer])
+            #expect(whole.drawnApart == 0 && whole.mean < 2 && whole.far < 0.01, "\(mode), whole: \(whole)")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func translucentColorsBurnAndDodgeAsCoreGraphicsMixesThem() throws {
+        // What is behind, what is drawn over it and how opaque that is; CoreGraphics does not hold what it mixes at black
+        // or white.
+        let cases: [(RenderBlendMode, Double, Double, Double)] = [
+            (.colorBurn, 0.6, 0.3, 0.5), (.colorBurn, 0.6, 0.35, 0.5), (.colorBurn, 0.8, 0, 0.25), (.colorBurn, 0.6, 0.4, 0.75),
+            (.colorBurn, 1, 0, 0.5), (.colorDodge, 0.6, 0.5, 0.5), (.colorDodge, 0.3, 0.9, 0.5), (.colorDodge, 0, 1, 0.5),
+            (.colorDodge, 0.5, 0.3, 0.75),
+        ]
+        for (mode, behind, drawn, opacity) in cases {
+            let list = RenderDisplayList(commands: [
+                .fill(.rect(.init(x: 0, y: 0, width: 4, height: 4)), paint: .color(.init(red: behind, green: behind, blue: behind))),
+                .save, .blend(mode),
+                .fill(.rect(.init(x: 0, y: 0, width: 4, height: 4)), paint: .color(.init(red: drawn, green: drawn, blue: drawn, alpha: opacity))),
+                .restore,
+            ])
+            let (native, skia) = try pixels(list, width: 4, height: 4, scale: 1)
+            #expect(abs(Int(native[20]) - Int(skia[20])) <= 2, "\(mode) of \(drawn) at \(opacity) over \(behind): \(native[20]) and \(skia[20])")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func masksLetThroughAsCoreGraphicsLets() throws {
+        let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
+        let mask = RenderDisplayList(commands: [
+            .fill(.ellipse(in: .init(x: 10, y: 5, width: 70, height: 55)), paint: .color(.init(red: 0, green: 0, blue: 0, alpha: 0.6))),
+            .text(.init("Mask", fontSize: 24), in: .init(x: 30, y: 30, width: 70, height: 30)),
+        ])
+        for scale in [1.0, 2.0] {
+            let apart = try effectPixels([.beginMask(mask, bounds: area)] + shapes + [.endMask], scale: scale)
+            #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "mask at \(scale)×: \(apart)")
         }
     }
 
