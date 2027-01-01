@@ -323,6 +323,63 @@ struct SkiaLayerRendererTests {
     }
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func cachedEffectsAreReusedAcrossIntegerPixelShifts() throws {
+        let area = RenderRect(x: 10, y: 5, width: 80, height: 50)
+        let gray = RenderColorMatrix(r: [0.3, 0.59, 0.11, 0, 0], g: [0.3, 0.59, 0.11, 0, 0], b: [0.3, 0.59, 0.11, 0, 0], a: [0, 0, 0, 1, 0])
+        let dark = RenderShadow(offset: .init(x: 3, y: 4), blur: 6, color: .init(red: 0.1, green: 0.1, blue: 0.3, alpha: 0.7))
+        let mask = RenderDisplayList(commands: [
+            .fill(.ellipse(in: .init(x: 10, y: 5, width: 60, height: 40)), paint: .color(.init(red: 0, green: 0, blue: 0, alpha: 0.7))),
+            .text(.init("M", fontSize: 22), in: .init(x: 24, y: 18, width: 40, height: 24)),
+        ])
+        let effects: [(String, [RenderCommand])] = [
+            ("blur", [.beginBlur(radius: 3, bounds: area)] + shapes + [.endBlur]),
+            ("colorMatrix", [.beginColorMatrix(gray, bounds: area)] + shapes + [.endColorMatrix]),
+            ("mask", [.beginMask(mask, bounds: area)] + shapes + [.endMask]),
+            ("threshold", [.beginFilter(.alphaThreshold(min: 0.4, max: 1, color: blue), bounds: area)] + shapes + [.endFilter]),
+            ("shadow", [.beginFilter(.shadow(dark, blend: .multiply, options: .above), bounds: area)] + shapes + [.endFilter]),
+        ]
+        for (name, effect) in effects {
+            for scale in [1.0, 2.0] {
+                let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+                let frame = CGRect(x: 0, y: 0, width: 160, height: 100)
+                let origin = RenderPoint(x: 0, y: 0)
+                let first = RenderDisplayList(commands: [.fill(.rect(.init(x: 0, y: 0, width: 160, height: 100)), paint: .color(.white))] + effect)
+                _ = try #require(renderer.renderAndRead(first, origin: origin, frame: frame, scale: scale))
+                let hitsBefore = renderer.cachedEffectHits
+                // Shift by an integer number of device pixels (e.g. 20 pt = 20 or 40 px).
+                let shifted = RenderDisplayList(commands: [
+                    .fill(.rect(.init(x: 0, y: 0, width: 160, height: 100)), paint: .color(.white)),
+                    .save, .transform(.init(a: 1, b: 0, c: 0, d: 1, tx: 20, ty: 15)),
+                ] + effect + [.restore])
+                let read = try #require(renderer.renderAndRead(shifted, origin: origin, frame: frame, scale: scale))
+                var skia = read.pixels
+                for index in stride(from: 0, to: skia.count, by: 4) { skia.swapAt(index, index + 2) }
+                let (native, fresh) = try pixels(shifted, width: 160, height: 100, scale: scale)
+                let vsNative = difference(native, skia)
+                let vsFresh = difference(fresh, skia)
+                #expect(renderer.cachedEffectHits == hitsBefore + 1, "\(name) at \(scale)× did not hit cache")
+                #expect(renderer.drawnApart == 0 && vsNative.mean < 2 && vsNative.far < 0.01 && vsFresh.mean < 0.5,
+                        "\(name) at \(scale)×: vsNative=\(vsNative), vsFresh=\(vsFresh)")
+            }
+        }
+        // A clipped effect must not reuse a cropped texture once unclipped.
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        let frame = CGRect(x: 0, y: 0, width: 120, height: 80)
+        let clipped = RenderDisplayList(commands: [
+            .save, .clip(.rect(.init(x: 30, y: 20, width: 40, height: 25))),
+            .beginBlur(radius: 3, bounds: area),
+        ] + shapes + [.endBlur, .restore])
+        _ = try #require(renderer.renderAndRead(clipped, origin: .init(x: 0, y: 0), frame: frame, scale: 2))
+        let unclipped = RenderDisplayList(commands: [.beginBlur(radius: 3, bounds: area)] + shapes + [.endBlur])
+        let read = try #require(renderer.renderAndRead(unclipped, origin: .init(x: 0, y: 0), frame: frame, scale: 2))
+        var skia = read.pixels
+        for index in stride(from: 0, to: skia.count, by: 4) { skia.swapAt(index, index + 2) }
+        let (native, _) = try pixels(unclipped, width: 120, height: 80, scale: 2)
+        let diff = difference(native, skia)
+        #expect(renderer.cachedEffectHits == 0 && diff.mean < 2 && diff.far < 0.01, "unclipped after clipped: \(diff)")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
     func alphaThresholdFiltersMatchCoreGraphics() throws {
         let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
         // Blurred shapes give a smooth gradient of opacities to exercise the 2×2 edge smoothing.
