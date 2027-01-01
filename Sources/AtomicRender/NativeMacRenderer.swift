@@ -1289,7 +1289,12 @@ import ImageIO
     }
 
     private final class CachedTextLayout {
+        struct UnderlineKey: Hashable {
+            let line, scale, x, y: Int
+        }
         let lines: RenderTextLayout.Lines
+        /// The pictures of the lines under the letters of each line, for the pixels they fall on; nil when it has none.
+        var underlines: [UnderlineKey: CGImage?] = [:]
         let layout: RenderTextLayout
         /// Where the text is drawn, from its corner.
         let ink: CGRect
@@ -1310,6 +1315,78 @@ import ImageIO
     func glyphRuns(of text: RenderText, in rect: RenderRect) -> (runs: [RenderTextLayout.GlyphRun], cut: Double?)? {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return ([], nil) }
         return layout(for: text, in: rect).glyphRuns
+    }
+
+    /// The gradients over the letters of `text` laid out in `rect`, from the corner of `rect`.
+    func gradientFills(of text: RenderText, in rect: RenderRect) -> [(index: Int, paint: RenderPaint, area: CGRect)] {
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty, text.gradient != nil || text.runs.contains(where: { $0.gradient != nil })
+        else { return [] }
+        let found = layout(for: text, in: rect)
+        return found.layout.gradientFills(of: found.lines)
+    }
+
+    /// What goes with the letters of `text` laid out in `rect`, as it is drawn here under `matrix`: the backgrounds and the
+    /// lines through them, from the corner of `rect`, and the pictures of the lines under them of each line, where they
+    /// go. Nil when the lines under them cannot be drawn so.
+    func decorations(of text: RenderText, in rect: RenderRect, matrix: CGAffineTransform)
+        -> (strips: [RenderTextLayout.Strip], underlines: [(line: Int, image: CGImage, place: RenderRect)])? {
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty,
+              text.isUnderlined || text.isStrikethrough
+                || text.runs.contains(where: { $0.background != nil || $0.isUnderlined == true || $0.isStrikethrough == true })
+        else { return ([], []) }
+        let found = layout(for: text, in: rect)
+        let scale = hypot(matrix.a, matrix.b)
+        let strips = found.layout.strips(of: found.lines, color: found.color, scale: scale)
+        guard text.isUnderlined || text.runs.contains(where: { $0.isUnderlined == true }) else { return (strips, []) }
+        guard matrix.b == 0, matrix.c == 0, matrix.a > 0, matrix.d > 0 else { return nil }
+        var underlines: [(line: Int, image: CGImage, place: RenderRect)] = []
+        for (number, shown) in found.lines.enumerated() {
+            // In the pixels they fall on: whole ones, and the part of one the line starts at.
+            let x = matrix.a * (rect.x + shown.origin.x) + matrix.tx, y = matrix.d * (rect.y + shown.origin.y) + matrix.ty
+            let phase = (x: x - x.rounded(.down), y: y - y.rounded(.down))
+            let key = CachedTextLayout.UnderlineKey(line: number, scale: Int((scale * 100).rounded()),
+                                                    x: Int((phase.x * 16).rounded()), y: Int((phase.y * 16).rounded()))
+            let image: CGImage
+            if let kept = found.underlines[key] {
+                guard let kept else { continue }
+                image = kept
+            } else {
+                let isUnderlined = (CTLineGetGlyphRuns(shown.line) as! [CTRun]).contains {
+                    ((CTRunGetAttributes($0) as NSDictionary)[kCTUnderlineStyleAttributeName as String] as? Int32 ?? 0) != 0
+                }
+                var made: CGImage?
+                if isUnderlined {
+                    // Lines under letters that cannot be drawn alone are drawn with them, apart.
+                    guard let alone = found.layout.underlines(of: found.lines, line: number, color: found.color),
+                          let picture = Self.picture(of: alone, width: CTLineGetTypographicBounds(shown.line, nil, nil, nil),
+                                                     below: shown.bottom - shown.origin.y, scale: scale,
+                                                     phase: (Double(key.x) / 16, Double(key.y) / 16)) else { return nil }
+                    made = picture
+                }
+                found.underlines[key] = made
+                guard let made else { continue }
+                image = made
+            }
+            let left = (x.rounded(.down) - 2 - matrix.tx) / matrix.a, top = (y.rounded(.down) - 2 - matrix.ty) / matrix.d
+            underlines.append((number, image, RenderRect(x: left, y: top, width: Double(image.width) / scale,
+                                                         height: Double(image.height) / scale)))
+        }
+        return (strips, underlines)
+    }
+
+    /// `line` drawn in a bitmap at `scale`, standing on a baseline 2 pixels and `phase.y` of one from its top, and starting
+    /// 2 pixels and `phase.x` of one from its left: as wide as `width` and as deep as `below` under the baseline.
+    private static func picture(of line: CTLine, width: Double, below: Double, scale: Double, phase: (x: Double, y: Double)) -> CGImage? {
+        let pixels = (width: Int((width * scale).rounded(.up)) + 6, height: Int((max(below, 1) * scale + 3).rounded(.up)) + 4)
+        guard scale > 0, pixels.width < 16384, pixels.height < 4096,
+              let bitmap = CGContext(data: nil, width: pixels.width, height: pixels.height, bitsPerComponent: 8, bytesPerRow: pixels.width * 4,
+                                     space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                     bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else { return nil }
+        bitmap.scaleBy(x: scale, y: scale)
+        // The y axis goes up.
+        bitmap.textPosition = CGPoint(x: (2 + phase.x) / scale, y: (Double(pixels.height) - 2 - phase.y) / scale)
+        CTLineDraw(line, bitmap)
+        return bitmap.makeImage()
     }
 
     /// The picture of `image` as it is drawn here in `rect` under `matrix`, and where it goes: `rect`, or the pixels a

@@ -197,6 +197,103 @@ struct SkiaLayerRendererTests {
         #expect(short.mean < 3 && short.far < 0.03, "cut short: \(short)")
     }
 
+    /// How far apart CoreGraphics and Skia draw `text` at `y`, and how many runs Skia gave CoreGraphics to draw apart.
+    private func decoratedPixels(_ text: RenderText, width: Double, height: Double, y: Double = 4,
+                                 scale: Double) throws -> (mean: Double, far: Double, drawnApart: Int) {
+        let list = RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: width, height: height)), paint: .color(.white)),
+            .text(text, in: .init(x: 4, y: y, width: width - 8, height: height - 8)),
+        ])
+        let (native, skia) = try pixels(list, width: Int(width), height: Int(height), scale: scale)
+        let apart = difference(native, skia)
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: width, height: height),
+                                   scale: scale)
+        return (apart.mean, apart.far, renderer.drawnApart)
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func textWithBackgroundsAndLinesUnderAndThroughIsDrawnAsCoreGraphicsDrawsIt() throws {
+        var underlined = RenderText("Underlined with descenders gjpqy", fontSize: 14)
+        underlined.isUnderlined = true
+        var struck = RenderText("Struck through all along", fontSize: 15)
+        struck.isStrikethrough = true
+        var parts = RenderText("Plain marked under dashed through blue", fontSize: 13)
+        var marked = RenderTextRun(location: 6, length: 6)
+        marked.background = .init(red: 1, green: 0.9, blue: 0.2)
+        var under = RenderTextRun(location: 13, length: 5)
+        under.isUnderlined = true
+        under.underlineStyle = .init(color: .init(red: 0.9, green: 0.1, blue: 0.1))
+        var dashed = RenderTextRun(location: 19, length: 14)
+        dashed.isStrikethrough = true
+        dashed.strikethroughStyle = .init(pattern: .dash)
+        dashed.weight = 700
+        var blue = RenderTextRun(location: 34, length: 4)
+        blue.isStrikethrough = true
+        blue.strikethroughStyle = .init(color: .init(red: 0.1, green: 0.2, blue: 0.9))
+        blue.fontSize = 18
+        parts.runs = [marked, under, dashed, blue]
+        var lines = RenderText("Lines under every line of a text that is long enough to wrap", fontSize: 12, alignment: .center)
+        lines.isUnderlined = true
+        lines.lineLimit = 3
+        var large = RenderText("Large", fontSize: 30)
+        large.isUnderlined = true
+        large.isStrikethrough = true
+        let cases: [(String, RenderText, Double, Double, Double)] = [
+            ("underlined", underlined, 240, 30, 4), ("underlined, half a pixel down", underlined, 240, 30, 4.25),
+            ("struck", struck, 220, 30, 4), ("parts", parts, 300, 34, 4), ("lines", lines, 180, 64, 4),
+            ("large", large, 120, 50, 4.5),
+        ]
+        for (name, text, width, height, y) in cases {
+            // Letters of single pixels are smoothed further apart.
+            // Large letters have more edges: alone they differ by 3.8.
+            for (scale, mean, far) in [(1.0, 4.5, 0.04), (2.0, name == "large" ? 4 : 3, 0.03)] {
+                let apart = try decoratedPixels(text, width: width, height: height, y: y, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < mean && apart.far < far, "\(name) at \(scale)×: \(apart)")
+            }
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func lettersOfAGradientArePaintedAsCoreGraphicsPaintsThem() throws {
+        let stops: [RenderGradientStop] = [.init(color: .init(red: 0.9, green: 0.1, blue: 0.3), location: 0),
+                                           .init(color: .init(red: 0.1, green: 0.3, blue: 0.9), location: 1)]
+        var linear = RenderText("A gradient over the letters", fontSize: 18)
+        linear.gradient = .init(.linearGradient(stops: stops, start: .init(x: 0, y: 0), end: .init(x: 1, y: 0)))
+        var radial = RenderText("Round, in two lines of letters", fontSize: 16)
+        radial.gradient = .init(.radialGradient(stops: stops, center: .init(x: 0.5, y: 0.5), startRadius: 0, endRadius: 0.6),
+                                isElliptical: true)
+        var part = RenderText("Only these words are colored", fontSize: 15)
+        var colored = RenderTextRun(location: 5, length: 11)
+        colored.gradient = .init(.linearGradient(stops: stops, start: .init(x: 0, y: 0), end: .init(x: 0, y: 1)))
+        colored.weight = 700
+        part.runs = [colored]
+        let cases: [(String, RenderText, Double, Double)] = [
+            ("linear", linear, 260, 34), ("radial", radial, 150, 60), ("part", part, 240, 30),
+        ]
+        for (name, text, width, height) in cases {
+            // The gradient is mixed a little apart over the letters: 3.3 where plain ones of one color are 2.3.
+            for (scale, mean) in [(1.0, 4.5), (2.0, 3.5)] {
+                let apart = try decoratedPixels(text, width: width, height: height, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < mean && apart.far < 0.04, "\(name) at \(scale)×: \(apart)")
+            }
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func dottedAndDashedLinesUnderLettersAreDrawnAsCoreTextDrawsThem() throws {
+        var dotted = RenderText("Dotted under gjpqy", fontSize: 14)
+        dotted.isUnderlined = true
+        dotted.underlineStyle = .init(pattern: .dot)
+        var dashed = RenderText("Dashed under, blue", fontSize: 14)
+        dashed.isUnderlined = true
+        dashed.underlineStyle = .init(pattern: .dash, color: .init(red: 0.1, green: 0.2, blue: 0.9))
+        for (name, text) in [("dotted", dotted), ("dashed", dashed)] {
+            let apart = try decoratedPixels(text, width: 180, height: 30, scale: 2)
+            #expect(apart.drawnApart == 0 && apart.mean < 3 && apart.far < 0.03, "\(name): \(apart)")
+        }
+    }
+
     /// A window of cards with shadows and texts, and a counter that reads `count`.
     private func window(_ count: Int, moved: Double = 0, inside: Int = 0) -> RenderDisplayList {
         var commands: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)), paint: .color(.white))]

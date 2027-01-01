@@ -248,7 +248,7 @@ import QuartzCore
             return isDrawn(paint)
         case let .text(text, _):
             // The text that has more than letters is seen once it is laid out.
-            return text.gradient == nil && !text.isUnderlined && !text.isStrikethrough
+            return true
         case .image:
             // All of them; what it is given to draw for symbols and named images, or symbols turned, is drawn apart.
             return true
@@ -398,6 +398,8 @@ import QuartzCore
             stroke(style, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
         case let .text(text, rect):
             guard let laid = typesetter.glyphRuns(of: text, in: rect) else { return false }
+            let gradients = typesetter.gradientFills(of: text, in: rect)
+            guard gradients.allSatisfy({ Self.isDrawn($0.paint) }) else { return false }
             if let cut = laid.cut {
                 skb_save(context)
                 skb_path_reset(context)
@@ -408,7 +410,47 @@ import QuartzCore
                 skb_path_close(context)
                 skb_clip(context, 0, 1)
             }
-            for run in laid.runs { draw(run, at: rect, alpha: a) }
+            guard let (strips, underlines) = typesetter.decorations(of: text, in: rect, matrix: matrix) else {
+                if laid.cut != nil { skb_restore(context) }
+                return false
+            }
+            if strips.isEmpty, underlines.isEmpty {
+                for run in laid.runs where run.gradient < 0 { draw(run, at: rect, alpha: a) }
+                // The letters of a gradient in black, and the gradient only where they are, as CoreGraphics does.
+                for fill in gradients {
+                    let area = fill.area.offsetBy(dx: rect.x, dy: rect.y)
+                    _ = run(.beginLayer(opacity: a, shadow: nil,
+                                        bounds: RenderRect(x: area.minX, y: area.minY, width: area.width, height: area.height)))
+                    for glyphs in laid.runs where glyphs.gradient == fill.index { draw(glyphs, at: rect, alpha: 1) }
+                    _ = run(.save)
+                    _ = run(.transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: rect.x, ty: rect.y)))
+                    skb_paint_in(context, 1)
+                    _ = run(.fill(.rect(RenderRect(x: fill.area.minX, y: fill.area.minY, width: fill.area.width, height: fill.area.height)),
+                                  paint: fill.paint))
+                    skb_paint_in(context, 0)
+                    _ = run(.restore)
+                    _ = run(.endLayer)
+                }
+            } else {
+                // Line by line, the backgrounds, the letters, and the lines under and through them, as CoreGraphics does.
+                var runs = laid.runs[...], over = strips.filter { !$0.isUnder }[...], under = strips.filter(\.isUnder)[...]
+                var pictures = underlines[...]
+                let last = max(laid.runs.last?.line ?? 0, strips.last?.line ?? 0, underlines.last?.line ?? 0)
+                for line in 0...last {
+                    while let strip = under.first, strip.line == line { fill(strip, at: rect, alpha: a); under.removeFirst() }
+                    while let run = runs.first, run.line == line { draw(run, at: rect, alpha: a); runs.removeFirst() }
+                    while let underline = pictures.first, underline.line == line {
+                        // On the very pixels CoreText drew it for.
+                        if let texture = texture(of: underline.image) {
+                            let place = underline.place
+                            skb_image_draw_part(context, texture, 0, 0, 0, 0, Float(place.x), Float(place.y), Float(place.width),
+                                                Float(place.height), Float(a), 0, 1, 0, 0, 0, -1, 0, 0)
+                        }
+                        pictures.removeFirst()
+                    }
+                    while let strip = over.first, strip.line == line { fill(strip, at: rect, alpha: a); over.removeFirst() }
+                }
+            }
             if laid.cut != nil { skb_restore(context) }
         case let .image(image, rect):
             guard let (picture, place, width, height, isExact) = picture(of: image, in: rect) else { return false }
@@ -498,12 +540,30 @@ import QuartzCore
             fonts[key] = (run.font, font)
         }
         let (r, g, b, a) = run.rgba
+        // CoreGraphics takes a baseline down to a whole pixel, where Skia takes it to the nearest one.
+        var y = rect.y
+        if let first = run.positions.first, matrix.b == 0, matrix.c == 0, matrix.d > 0 {
+            let device = matrix.d * (rect.y + first.y) + matrix.ty
+            y += ((device - 0.001).rounded(.up) - device) / matrix.d
+        }
         run.glyphs.withUnsafeBufferPointer { glyphs in
             run.positions.withUnsafeBytes { places in
                 skb_glyphs(context, font, glyphs.baseAddress, places.baseAddress?.assumingMemoryBound(to: Double.self),
-                           Int32(glyphs.count), Float(rect.x), Float(rect.y), r, g, b, a * Float(alpha))
+                           Int32(glyphs.count), Float(rect.x), Float(y), r, g, b, a * Float(alpha))
             }
         }
+    }
+
+    private func fill(_ strip: RenderTextLayout.Strip, at rect: RenderRect, alpha: Double) {
+        let place = strip.rect.offsetBy(dx: rect.x, dy: rect.y)
+        skb_path_reset(context)
+        skb_path_move(context, Float(place.minX), Float(place.minY))
+        skb_path_line(context, Float(place.maxX), Float(place.minY))
+        skb_path_line(context, Float(place.maxX), Float(place.maxY))
+        skb_path_line(context, Float(place.minX), Float(place.maxY))
+        skb_path_close(context)
+        let (r, g, b, a) = strip.rgba
+        skb_fill(context, 0, r, g, b, a * Float(alpha))
     }
 
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
