@@ -68,13 +68,15 @@ struct SkiaLayerRendererTests {
     func whatSkiaDoesNotDrawIsDrawnByCoreGraphicsInItsPlace() throws {
         let list = RenderDisplayList(commands: [
             .fill(.rect(.init(x: 0, y: 0, width: 100, height: 64)), paint: .color(.init(red: 1, green: 1, blue: 1))),
-            .beginFilter(.alphaThreshold(min: 0.5, max: 1, color: blue), bounds: .init(x: 0, y: 0, width: 100, height: 64)),
+            .beginFilter(.color(RenderShader(library: .main, name: "missing")), bounds: .init(x: 0, y: 0, width: 100, height: 64)),
             .fill(.ellipse(in: .init(x: 20, y: 16, width: 60, height: 30)), paint: .color(red)),
             .endFilter,
         ])
         let (native, skia) = try pixels(list, width: 100, height: 64, scale: 2)
         let apart = difference(native, skia)
-        #expect(apart.mean < 1 && apart.far == 0, "\(apart)")
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: 100, height: 64), scale: 2)
+        #expect(renderer.drawnApart == 1 && apart.mean < 1 && apart.far == 0, "\(apart)")
     }
 
     private let stops: [RenderGradientStop] = [
@@ -321,6 +323,79 @@ struct SkiaLayerRendererTests {
     }
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func alphaThresholdFiltersMatchCoreGraphics() throws {
+        let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
+        // Blurred shapes give a smooth gradient of opacities to exercise the 2×2 edge smoothing.
+        let soft: [RenderCommand] = [.beginBlur(radius: 4, bounds: area)] + shapes + [.endBlur]
+        let cases: [(String, [RenderCommand])] = [
+            ("min only", [.beginFilter(.alphaThreshold(min: 0.5, max: 1, color: blue), bounds: area)] + soft + [.endFilter]),
+            ("band", [.beginFilter(.alphaThreshold(min: 0.25, max: 0.75, color: .init(red: 0.2, green: 0.8, blue: 0.3, alpha: 0.8)), bounds: area)] + soft + [.endFilter]),
+            ("faded", [.opacity(0.6), .beginFilter(.alphaThreshold(min: 0.4, max: 1, color: red), bounds: area)] + shapes + [.endFilter]),
+            ("blended", [.save, .blend(.multiply), .beginFilter(.alphaThreshold(min: 0.5, max: 1, color: .init(red: 0.8, green: 0.2, blue: 0.6)), bounds: area)] + soft + [.endFilter, .restore]),
+        ]
+        let plain = try pixels(RenderDisplayList(commands: []), width: 120, height: 80, scale: 1).native
+        for (name, commands) in cases {
+            for scale in [1.0, 2.0] {
+                let apart = try effectPixels(commands, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name) at \(scale)×: \(apart)")
+            }
+            // Not two empty images.
+            let drawn = try pixels(RenderDisplayList(commands: commands), width: 120, height: 80, scale: 1).skia
+            #expect(difference(drawn, plain).mean > 1, "\(name) drew nothing")
+        }
+        // Display P3 color.
+        let p3List = RenderDisplayList(commands: [
+            .beginFilter(.alphaThreshold(min: 0.5, max: 1, color: p3Red), bounds: area),
+            .fill(.ellipse(in: .init(x: 20, y: 15, width: 60, height: 40)), paint: .color(.white)),
+            .endFilter,
+        ])
+        let (p3Native, p3Skia) = try pixelsInP3(p3List, width: 120, height: 80)
+        let p3Diff = difference(p3Native, p3Skia)
+        #expect(p3Diff.mean < 2 && p3Diff.far < 0.01, "P3 threshold: \(p3Diff)")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func shadowFiltersMatchCoreGraphics() throws {
+        let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
+        let dark = RenderShadow(offset: .init(x: 4, y: 5), blur: 6, color: .init(red: 0.1, green: 0.1, blue: 0.3, alpha: 0.7))
+        let sharp = RenderShadow(offset: .init(x: -3, y: 4), blur: 0, color: .init(red: 0.8, green: 0.1, blue: 0.2, alpha: 0.6))
+        let cases: [(String, [RenderCommand])] = [
+            ("behind", [.beginFilter(.shadow(dark), bounds: area)] + shapes + [.endFilter]),
+            ("above", [.beginFilter(.shadow(dark, options: .above), bounds: area)] + shapes + [.endFilter]),
+            ("above multiply", [.beginFilter(.shadow(dark, blend: .multiply, options: .above), bounds: area)] + shapes + [.endFilter]),
+            ("above plusDarker", [.beginFilter(.shadow(dark, blend: .plusDarker, options: .above), bounds: area)] + shapes + [.endFilter]),
+            ("only", [.beginFilter(.shadow(dark, options: .only), bounds: area)] + shapes + [.endFilter]),
+            ("inverted", [.beginFilter(.shadow(dark, options: .inverted), bounds: area)] + shapes + [.endFilter]),
+            ("above inverted", [.beginFilter(.shadow(dark, blend: .multiply, options: [.above, .inverted]), bounds: area)] + shapes + [.endFilter]),
+            ("only inverted", [.beginFilter(.shadow(dark, options: [.only, .inverted]), bounds: area)] + shapes + [.endFilter]),
+            ("sharp inverted", [.beginFilter(.shadow(sharp, options: .inverted), bounds: area)] + shapes + [.endFilter]),
+            ("faded", [.opacity(0.6), .beginFilter(.shadow(dark), bounds: area)] + shapes + [.endFilter]),
+            ("turned", [.save, .transform(.init(a: 0.9, b: 0.2, c: -0.2, d: 0.9, tx: 12, ty: -4)),
+                        .beginFilter(.shadow(dark), bounds: area)] + shapes + [.endFilter, .restore]),
+        ]
+        let plain = try pixels(RenderDisplayList(commands: []), width: 120, height: 80, scale: 1).native
+        for (name, commands) in cases {
+            for scale in [1.0, 2.0] {
+                let apart = try effectPixels(commands, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name) at \(scale)×: \(apart)")
+            }
+            let drawn = try pixels(RenderDisplayList(commands: commands), width: 120, height: 80, scale: 1).skia
+            #expect(difference(drawn, plain).mean > 1, "\(name) drew nothing")
+        }
+        // Display P3 shadow color.
+        let p3Shadow = RenderShadow(offset: .init(x: 4, y: 4), blur: 6, color: p3Red)
+        let p3List = RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: 120, height: 80)), paint: .color(.white)),
+            .beginFilter(.shadow(p3Shadow), bounds: area),
+            .fill(.roundedRect(.init(x: 24, y: 16, width: 60, height: 36), radius: 8), paint: .color(blue)),
+            .endFilter,
+        ])
+        let (p3Native, p3Skia) = try pixelsInP3(p3List, width: 120, height: 80)
+        let p3Diff = difference(p3Native, p3Skia)
+        #expect(p3Diff.mean < 2 && p3Diff.far < 0.01, "P3 shadow: \(p3Diff)")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
     func blursAreDrawnAsCoreImageBlurs() throws {
         let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
         let cases: [(String, [RenderCommand])] = [
@@ -521,7 +596,7 @@ struct SkiaLayerRendererTests {
                                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
             bitmap.translateBy(x: 0, y: Double(h))
             bitmap.scaleBy(x: 2, y: -2)
-            try NativeMacRenderer().render(list, in: bitmap)
+            try NativeMacRenderer(effectColorSpace: space).render(list, in: bitmap)
         }
         let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
         let read = try #require(renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0),

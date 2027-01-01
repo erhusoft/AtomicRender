@@ -55,6 +55,8 @@ import QuartzCore
         case blur(sigma: Float)
         case colorMatrix([Float])
         case projection(RenderProjection, origin: RenderPoint)
+        case threshold(low: Float, high: Float, color: RenderColor)
+        case shadow(dx: Float, dy: Float, sigma: Float, color: RenderColor, blend: Int32, options: Int32)
         case mask(RenderDisplayList, bounds: RenderRect)
         /// A mask of one shape, drawn as a clip, in a layer when it is not opaque as a whole.
         case shape(layered: Bool)
@@ -262,7 +264,7 @@ import QuartzCore
         switch command {
         case let .fill(_, paint, _), let .stroke(_, paint, _):
             return isDrawn(paint)
-        case let .text(text, _):
+        case .text:
             // The text that has more than letters is seen once it is laid out.
             return true
         case .image:
@@ -275,8 +277,14 @@ import QuartzCore
         case let .blend(mode), let .beginBlend(mode):
             return skia(mode) != nil
         case .beginBlur, .endBlur, .beginColorMatrix, .endColorMatrix, .beginMask, .endMask, .beginProjection, .endProjection,
-             .clipToMask:
+             .clipToMask, .endFilter:
             return true
+        case let .beginFilter(filter, _):
+            switch filter {
+            case .alphaThreshold: return true
+            case let .shadow(_, blend, _): return skia(blend) != nil
+            case .color, .distortion, .layer: return false
+            }
         default:
             return false
         }
@@ -580,7 +588,29 @@ import QuartzCore
             else { return false }
             effects.append(.mask(mask, bounds: bounds))
             open()
-        case .endBlur, .endColorMatrix, .endMask, .endProjection:
+        case let .beginFilter(filter, bounds):
+            let scale = max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d))
+            let spread = Float((filter.reach * scale).rounded(.up) + 1)
+            switch filter {
+            case let .alphaThreshold(min, max, color):
+                guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
+                                          spread, 1) != 0 else { return false }
+                effects.append(.threshold(low: Float(min), high: Float(max), color: color))
+                open()
+            case let .shadow(shadow, blend, options):
+                guard let mode = Self.skia(blend) else { return false }
+                let clips: Int32 = options.contains(.inverted) ? 2 : 1
+                guard skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
+                                          spread, clips) != 0 else { return false }
+                let dx = Float(shadow.offset.x * matrix.a + shadow.offset.y * matrix.c)
+                let dy = Float(shadow.offset.x * matrix.b + shadow.offset.y * matrix.d)
+                let sigma = Float(max(0, shadow.blur / 2) * scale)
+                effects.append(.shadow(dx: dx, dy: dy, sigma: sigma, color: shadow.color, blend: mode, options: Int32(options.rawValue)))
+                open()
+            case .color, .distortion, .layer:
+                return false
+            }
+        case .endBlur, .endColorMatrix, .endMask, .endProjection, .endFilter:
             guard let effect = effects.popLast() else { return true }
             if case let .shape(layered) = effect {
                 if layered { skb_restore(context) }
@@ -609,6 +639,12 @@ import QuartzCore
                     skb_offscreen_end_projected(context, $0.baseAddress, p.xPerspective, p.yPerspective, p.depth, origin.x, origin.y,
                                                 Float(alpha.last ?? 1), mode)
                 }
+            case let .threshold(low, high, c):
+                skb_offscreen_end_threshold(context, low, high, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
+                                            Float(alpha.last ?? 1), mode)
+            case let .shadow(dx, dy, sigma, c, blend, options):
+                skb_offscreen_end_shadow(context, dx, dy, sigma, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
+                                         blend, options, Float(alpha.last ?? 1), mode)
             }
         case let .transform(t):
             skb_concat(context, t.a, t.b, t.c, t.d, t.tx, t.ty)
