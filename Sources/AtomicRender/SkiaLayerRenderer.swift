@@ -64,6 +64,9 @@ import QuartzCore
     /// The pictures put on the GPU, with the frame each was last drawn in.
     private var pictures: [ObjectIdentifier: (image: CGImage, texture: Int32, frame: Int)] = [:]
     private var frame = 0
+    /// The space it draws in: 0 sRGB, 1 Display P3.
+    private var space: Int32 = 0
+    private static let displayP3 = CGColorSpace(name: CGColorSpace.displayP3)!
     /// What keeps the frames, and its size in pixels.
     private var back: Int32 = 0
     private var backSize = CGSize.zero
@@ -90,15 +93,16 @@ import QuartzCore
 
     /// Draws `list`, whose `origin` is at the corner of the layer, in the layer at `frame`: only what changed since the
     /// last one, and nothing when nothing did.
-    public func render(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat) {
-        _ = show(list, origin: origin, frame: frame, scale: scale, reading: false)
+    /// - Parameter wideColor: Whether it draws in Display P3, where the colors of wider gamuts show, or in sRGB.
+    public func render(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat, wideColor: Bool = false) {
+        _ = show(list, origin: origin, frame: frame, scale: scale, wideColor: wideColor, reading: false)
     }
 
     /// Draws `list` as `render` does and gives its BGRA pixels, premultiplied, with the width they are in.
-    public func renderAndRead(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect,
-                              scale: CGFloat) -> (pixels: [UInt8], width: Int)? {
+    public func renderAndRead(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat,
+                              wideColor: Bool = false) -> (pixels: [UInt8], width: Int)? {
         layer.framebufferOnly = false
-        return show(list, origin: origin, frame: frame, scale: scale, reading: true)
+        return show(list, origin: origin, frame: frame, scale: scale, wideColor: wideColor, reading: true)
     }
 
     /// Has the next frame drawn whole, and what was drawn apart drawn again: the same things look different.
@@ -106,6 +110,8 @@ import QuartzCore
         shown = nil
         for kept in apart where kept.image != 0 { skb_image_free(context, kept.image) }
         apart = []
+        for kept in pictures.values { skb_image_free(context, kept.texture) }
+        pictures = [:]
     }
 
     /// What is drawn whole or not at all when part of a frame is drawn again: what CoreGraphics draws apart. Skia draws a
@@ -121,8 +127,17 @@ import QuartzCore
     /// The parts of the last frame that were drawn again, in the coordinates of the list; all of it when nil.
     private(set) var drawnAgain: [RenderRect]?
 
-    private func show(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat,
+    private func show(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat, wideColor: Bool,
                       reading: Bool) -> (pixels: [UInt8], width: Int)? {
+        // What was drawn in another space is drawn again in this one.
+        let space: Int32 = wideColor ? 1 : 0
+        if space != self.space {
+            self.space = space
+            layer.colorspace = space == 1 ? Self.displayP3 : Self.sRGB
+            drawAllAgain()
+            if back != 0 { skb_back_free(context, back) }
+            back = 0
+        }
         if layer.frame != frame { layer.frame = frame }
         if layer.contentsScale != scale { layer.contentsScale = scale }
         let size = CGSize(width: (frame.width * scale).rounded(), height: (frame.height * scale).rounded())
@@ -130,7 +145,7 @@ import QuartzCore
         if layer.drawableSize != size { layer.drawableSize = size }
         if back == 0 || backSize != size {
             if back != 0 { skb_back_free(context, back) }
-            back = skb_back_make(context, Int32(size.width), Int32(size.height))
+            back = skb_back_make(context, Int32(size.width), Int32(size.height), space)
             backSize = size
             shown = nil
         }
@@ -461,6 +476,9 @@ import QuartzCore
 
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
 
+    /// The space of the bitmaps CoreGraphics draws for it, the one it draws in.
+    private var drawingSpace: CGColorSpace { space == 1 ? Self.displayP3 : Self.sRGB }
+
     /// The texture of the picture of `image`, put on the GPU the first time.
     private func picture(of image: RenderImage) -> Int32? {
         guard let native = typesetter.picture(of: image) else { return nil }
@@ -472,10 +490,10 @@ import QuartzCore
         let width = native.width, height = native.height
         guard width > 0, height > 0, width <= 16384, height <= 16384,
               let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                     space: Self.sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                     space: drawingSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
               let data = bitmap.data else { return nil }
         bitmap.draw(native, in: CGRect(x: 0, y: 0, width: width, height: height))
-        let texture = skb_picture_make(context, data, Int32(width), Int32(height), width * 4)
+        let texture = skb_picture_make(context, data, Int32(width), Int32(height), width * 4, space)
         guard texture != 0 else { return nil }
         pictures[key] = (native, texture, frame)
         return texture
@@ -516,9 +534,9 @@ import QuartzCore
         let width = Int(size.width), height = Int(size.height)
         var kept = Apart(commands: commands, matrix: matrix, frame: frame)
         defer { apart.append(kept) }
-        guard width > 0, height > 0, let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
+        guard width > 0, height > 0,
               let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
-                                     space: sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+                                     space: drawingSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
               let data = bitmap.data else { return }
         bitmap.translateBy(x: 0, y: CGFloat(height))
         bitmap.scaleBy(x: 1, y: -1)
@@ -541,7 +559,7 @@ import QuartzCore
         }
         guard maxX >= minX else { return }
         let w = maxX - minX + 1, h = maxY - minY + 1
-        kept.image = skb_image_make(context, pixels + (minY * width + minX) * 4, Int32(w), Int32(h), width * 4)
+        kept.image = skb_image_make(context, pixels + (minY * width + minX) * 4, Int32(w), Int32(h), width * 4, space)
         (kept.x, kept.y, kept.width, kept.height) = (Float(minX), Float(minY), Float(w), Float(h))
         skb_image_draw(context, kept.image, kept.x, kept.y, kept.width, kept.height, a)
     }

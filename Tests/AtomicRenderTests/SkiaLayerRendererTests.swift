@@ -246,6 +246,66 @@ struct SkiaLayerRendererTests {
         #expect(kept.drawnAgain == nil)
     }
 
+    /// The RGBA pixels, premultiplied, that CoreGraphics and Skia draw for `list` in Display P3, at 2×.
+    private func pixelsInP3(_ list: RenderDisplayList, width: Int, height: Int) throws -> (native: [UInt8], skia: [UInt8]) {
+        let w = width * 2, h = height * 2
+        var native = [UInt8](repeating: 0, count: w * h * 4)
+        let space = try #require(CGColorSpace(name: CGColorSpace.displayP3))
+        try native.withUnsafeMutableBytes { raw in
+            let bitmap = try #require(CGContext(data: raw.baseAddress, width: w, height: h, bitsPerComponent: 8,
+                                                bytesPerRow: w * 4, space: space,
+                                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+            bitmap.translateBy(x: 0, y: Double(h))
+            bitmap.scaleBy(x: 2, y: -2)
+            try NativeMacRenderer().render(list, in: bitmap)
+        }
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        let read = try #require(renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0),
+                                                       frame: CGRect(x: 0, y: 0, width: width, height: height), scale: 2,
+                                                       wideColor: true))
+        var skia = read.pixels
+        for index in stride(from: 0, to: skia.count, by: 4) { skia.swapAt(index, index + 2) }
+        return (native, skia)
+    }
+
+    /// The red of Display P3, in extended sRGB.
+    private let p3Red = RenderColor(red: 1.0931, green: -0.2267, blue: -0.1501)
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func theColorsOfWiderGamutsAreKeptInDisplayP3() throws {
+        let list = RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: 20, height: 20)), paint: .color(p3Red)),
+            .fill(.rect(.init(x: 20, y: 0, width: 20, height: 20)), paint: .color(red)),
+        ])
+        let (native, skia) = try pixelsInP3(list, width: 40, height: 20)
+        // The middle of each square.
+        func at(_ pixels: [UInt8], _ x: Int) -> [UInt8] { Array(pixels[(20 * 80 + x) * 4..<(20 * 80 + x) * 4 + 3]) }
+        for (name, pixels) in [("CoreGraphics", native), ("Skia", skia)] {
+            #expect(at(pixels, 20) == [255, 0, 0], "\(name): \(at(pixels, 20))")
+            // The red of sRGB is not as deep in Display P3.
+            #expect(zip(at(pixels, 60), [234, 51, 35]).allSatisfy { abs(Int($0) - $1) <= 1 }, "\(name): \(at(pixels, 60))")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func skiaDrawsInDisplayP3AsCoreGraphicsDoes() throws {
+        let wide: [RenderGradientStop] = [.init(color: p3Red, location: 0), .init(color: .init(red: -0.3, green: 1.05, blue: 0.2), location: 1)]
+        var text = RenderText("Rojo de P3", fontSize: 15)
+        text.color = p3Red
+        let list = RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: 160, height: 90)), paint: .color(.white)),
+            .fill(.rect(.init(x: 6, y: 6, width: 70, height: 36)),
+                  paint: .linearGradient(stops: wide, start: .init(x: 6, y: 0), end: .init(x: 76, y: 0))),
+            .beginLayer(shadow: RenderShadow(offset: .init(x: 3, y: 4), blur: 6, color: .init(red: 0, green: 0.1, blue: 0.9, alpha: 0.6))),
+            .fill(.roundedRect(.init(x: 90, y: 8, width: 56, height: 32), radius: 6), paint: .color(p3Red)),
+            .endLayer,
+            .text(text, in: .init(x: 6, y: 56, width: 150, height: 22)),
+        ])
+        let (native, skia) = try pixelsInP3(list, width: 160, height: 90)
+        let apart = difference(native, skia)
+        #expect(apart.mean < 2 && apart.far < 0.01, "\(apart)")
+    }
+
     /// A picture of 40 by 30 pixels, with colors and clear parts.
     private func picture() throws -> CGImage {
         let bitmap = try #require(CGContext(data: nil, width: 40, height: 30, bitsPerComponent: 8, bytesPerRow: 160,
