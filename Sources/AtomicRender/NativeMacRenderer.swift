@@ -833,7 +833,7 @@ import ImageIO
             // Without antialiasing, wedges that share an edge cover each pixel once, so translucent colors leave no seams.
             let end = start + step
             let c = color(at: (Double(index) + 0.5) / Double(wedges))
-            context.setFillColor(CGColor(srgbRed: c.red, green: c.green, blue: c.blue, alpha: c.alpha))
+            context.setFillColor(c.cgColor)
             context.beginPath()
             context.move(to: center.cgPoint)
             context.addLine(to: CGPoint(x: center.x + radius * cos(start), y: center.y + radius * sin(start)))
@@ -851,7 +851,8 @@ import ImageIO
         }
         let stops = stops.count == 1 ? [RenderGradientStop(color: stops[0].color, location: 0),
                                        RenderGradientStop(color: stops[0].color, location: 1)] : stops
-        guard let gradient = CGGradient(colorsSpace: CGColorSpace(name: CGColorSpace.sRGB),
+        // Mixed in extended sRGB, which is sRGB for its colors, and does not cut the wider ones.
+        guard let gradient = CGGradient(colorsSpace: RenderColor.extendedSRGB,
                                         colors: stops.map { $0.color.cgColor } as CFArray,
                                         locations: stops.map { CGFloat($0.location) }) else { throw RenderError.invalidGradient }
         return gradient
@@ -1261,7 +1262,7 @@ import ImageIO
             context.addPath(mask)
             context.clip(using: .evenOdd)
             context.setBlendMode(.color)
-            context.setFillColor(CGColor(srgbRed: tint.red, green: tint.green, blue: tint.blue, alpha: tint.alpha))
+            context.setFillColor(tint.cgColor)
             context.fill(bounds)
             context.restoreGState()
             return
@@ -1275,7 +1276,7 @@ import ImageIO
         context.addPath(CGPath(roundedRect: shape, cornerWidth: radius, cornerHeight: radius, transform: nil))
         context.clip()
         context.setBlendMode(.color)
-        context.setFillColor(CGColor(srgbRed: tint.red, green: tint.green, blue: tint.blue, alpha: tint.alpha))
+        context.setFillColor(tint.cgColor)
         context.fill(shape)
         context.restoreGState()
     }
@@ -1625,7 +1626,13 @@ private extension CGContext {
 private extension RenderPoint { var cgPoint: CGPoint { CGPoint(x: x, y: y) } }
 private extension RenderRect { var cgRect: CGRect { CGRect(x: x, y: y, width: width, height: height) } }
 extension RenderColor {
-    var cgColor: CGColor { CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha) }
+    /// In extended sRGB: the colors of wider gamuts, as Display P3, have parts below 0 or above 1, which plain sRGB would
+    /// cut.
+    var cgColor: CGColor {
+        CGColor(colorSpace: Self.extendedSRGB, components: [red, green, blue, alpha])
+            ?? CGColor(srgbRed: red, green: green, blue: blue, alpha: alpha)
+    }
+    static let extendedSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB)!
 }
 extension RenderPath {
     var cgPath: CGPath {

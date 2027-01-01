@@ -389,7 +389,8 @@ struct RenderTextLayout {
 
     /// The letters of `lines` as runs of glyphs, and the width the text is cut at; nil when the lines have more than
     /// letters (backgrounds, lines under or through them, images, gradients) or letters set slanted or turned.
-    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+    /// Extended, so that the colors of wider gamuts are kept.
+    private static let sRGB = CGColorSpace(name: CGColorSpace.extendedSRGB)!
 
     func glyphRuns(of lines: Lines, color: CGColor) -> (runs: [GlyphRun], cut: Double?)? {
         guard decorations.isEmpty, images.isEmpty, gradients.isEmpty, !text.isUnderlined, !text.isStrikethrough else { return nil }
