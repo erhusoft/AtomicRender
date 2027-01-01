@@ -197,6 +197,55 @@ struct SkiaLayerRendererTests {
         #expect(short.mean < 3 && short.far < 0.03, "cut short: \(short)")
     }
 
+    /// A window of cards with shadows and texts, and a counter that reads `count`.
+    private func window(_ count: Int, moved: Double = 0, inside: Int = 0) -> RenderDisplayList {
+        var commands: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)), paint: .color(.white))]
+        for index in 0..<4 {
+            let x = 10 + Double(index) * 46 + (index == 3 ? moved : 0)
+            commands += [
+                .beginLayer(opacity: 1, shadow: RenderShadow(offset: .init(x: 0, y: 3), blur: 6,
+                                                             color: .init(red: 0, green: 0, blue: 0, alpha: 0.4)),
+                            bounds: .init(x: x, y: 80, width: 36, height: 50)),
+                .fill(.roundedRect(.init(x: x, y: 80, width: 36, height: 50), radius: 6),
+                      paint: .linearGradient(stops: stops, start: .init(x: x, y: 80), end: .init(x: x, y: 130))),
+                .text(.init(index == 1 ? "\(inside)" : "", fontSize: 11), in: .init(x: x + 4, y: 104, width: 28, height: 14)),
+                .endLayer,
+                .text(.init("C\(index)", fontSize: 12), in: .init(x: x + 4, y: 134, width: 30, height: 16)),
+            ]
+        }
+        commands.append(.text(.init("Cuadro \(count)", fontSize: 13), in: .init(x: 8, y: 8, width: 120, height: 18)))
+        return RenderDisplayList(commands: commands)
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func onlyWhatChangedIsDrawnAgainAndLooksAsIfAllWere() throws {
+        let frame = CGRect(x: 0, y: 0, width: 200, height: 160), origin = RenderPoint(x: 0, y: 0)
+        let kept = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        _ = kept.renderAndRead(window(1), origin: origin, frame: frame, scale: 2)
+        #expect(kept.drawnAgain == nil)
+        // The counter changes, then a card moves.
+        for (list, name) in [(window(2), "counter"), (window(2, moved: 3), "card"), (window(2, moved: 3, inside: 7), "inside")] {
+            let partly = try #require(kept.renderAndRead(list, origin: origin, frame: frame, scale: 2))
+            let area = try #require(kept.drawnAgain, "\(name)").reduce(0) { $0 + $1.width * $1.height }
+            #expect(area > 0 && area < 200 * 160 * 0.8, "\(name): \(area)")
+            let whole = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() }?
+                .renderAndRead(list, origin: origin, frame: frame, scale: 2))
+            // A layer drawn in part smooths its edges a little apart where the part cuts it, on a few pixels.
+            let differences = zip(partly.pixels, whole.pixels).map { abs(Int($0) - Int($1)) }
+            let most = differences.max() ?? 0, some = differences.filter { $0 > 2 }.count
+            #expect(most <= 12 && some < 40, "\(name): \(most), \(some), drawn again \(kept.drawnAgain ?? [])")
+        }
+        // Nothing changes.
+        _ = kept.renderAndRead(window(2, moved: 3, inside: 7), origin: origin, frame: frame, scale: 2)
+        #expect(kept.drawnAgain == [])
+        // Asked to, or on another scale, all of it is drawn again.
+        kept.drawAllAgain()
+        _ = kept.renderAndRead(window(2, moved: 3), origin: origin, frame: frame, scale: 2)
+        #expect(kept.drawnAgain == nil)
+        _ = kept.renderAndRead(window(2, moved: 3), origin: origin, frame: frame, scale: 1)
+        #expect(kept.drawnAgain == nil)
+    }
+
     /// A picture of 40 by 30 pixels, with colors and clear parts.
     private func picture() throws -> CGImage {
         let bitmap = try #require(CGContext(data: nil, width: 40, height: 30, bitsPerComponent: 8, bytesPerRow: 160,

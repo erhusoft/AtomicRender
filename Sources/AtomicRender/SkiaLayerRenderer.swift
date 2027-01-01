@@ -53,7 +53,8 @@ import QuartzCore
         let matrix: CGAffineTransform
         var image: Int32 = 0
         var x: Float = 0, y: Float = 0, width: Float = 0, height: Float = 0
-        var used = true
+        /// The last frame that drew it.
+        var frame: Int
     }
     private var apart: [Apart] = []
     /// What lays out text as CoreGraphics does, and decodes pictures.
@@ -63,6 +64,11 @@ import QuartzCore
     /// The pictures put on the GPU, with the frame each was last drawn in.
     private var pictures: [ObjectIdentifier: (image: CGImage, texture: Int32, frame: Int)] = [:]
     private var frame = 0
+    /// What keeps the frames, and its size in pixels.
+    private var back: Int32 = 0
+    private var backSize = CGSize.zero
+    /// The last list shown, with where it was.
+    private var shown: (list: RenderDisplayList, origin: RenderPoint, scale: CGFloat)?
 
     private init(gpu: GPU, drawingApart: @escaping () -> NativeMacRenderer) {
         context = gpu.context
@@ -76,41 +82,112 @@ import QuartzCore
         layer.actions = ["bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "contents": NSNull(), "hidden": NSNull()]
     }
 
-    /// Draws `list`, whose `origin` is at the corner of the layer, in the layer at `frame`.
+    isolated deinit {
+        if back != 0 { skb_back_free(context, back) }
+        for kept in apart where kept.image != 0 { skb_image_free(context, kept.image) }
+        for kept in pictures.values { skb_image_free(context, kept.texture) }
+    }
+
+    /// Draws `list`, whose `origin` is at the corner of the layer, in the layer at `frame`: only what changed since the
+    /// last one, and nothing when nothing did.
     public func render(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat) {
-        guard begin(origin: origin, frame: frame, scale: scale) else { return }
-        draw(list)
-        skb_present(context)
-        endFrame()
+        _ = show(list, origin: origin, frame: frame, scale: scale, reading: false)
     }
 
     /// Draws `list` as `render` does and gives its BGRA pixels, premultiplied, with the width they are in.
     public func renderAndRead(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect,
                               scale: CGFloat) -> (pixels: [UInt8], width: Int)? {
         layer.framebufferOnly = false
-        guard begin(origin: origin, frame: frame, scale: scale) else { return nil }
-        draw(list)
-        let width = Int(layer.drawableSize.width), height = Int(layer.drawableSize.height)
-        var pixels = [UInt8](repeating: 0, count: width * height * 4)
-        pixels.withUnsafeMutableBytes { skb_present_read(context, $0.baseAddress, width * 4) }
-        endFrame()
-        return (pixels, width)
+        return show(list, origin: origin, frame: frame, scale: scale, reading: true)
     }
 
-    private func begin(origin: RenderPoint, frame: CGRect, scale: CGFloat) -> Bool {
+    /// Has the next frame drawn whole, and what was drawn apart drawn again: the same things look different.
+    public func drawAllAgain() {
+        shown = nil
+        for kept in apart where kept.image != 0 { skb_image_free(context, kept.image) }
+        apart = []
+    }
+
+    /// What is drawn whole or not at all when part of a frame is drawn again: what CoreGraphics draws apart. Skia draws a
+    /// shadow, or a conic gradient, in part as it draws it whole.
+    private static func isWhole(_ command: RenderCommand) -> Bool {
+        switch command {
+        case .beginLayer: false
+        case .fill(_, .conicGradient, _), .stroke(_, .conicGradient, _): false
+        default: command.isIndivisible
+        }
+    }
+
+    /// The parts of the last frame that were drawn again, in the coordinates of the list; all of it when nil.
+    private(set) var drawnAgain: [RenderRect]?
+
+    private func show(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat,
+                      reading: Bool) -> (pixels: [UInt8], width: Int)? {
         if layer.frame != frame { layer.frame = frame }
         if layer.contentsScale != scale { layer.contentsScale = scale }
         let size = CGSize(width: (frame.width * scale).rounded(), height: (frame.height * scale).rounded())
-        guard size.width > 0, size.height > 0 else { return false }
+        guard size.width > 0, size.height > 0 else { return nil }
         if layer.drawableSize != size { layer.drawableSize = size }
-        guard skb_begin_drawable(context, Unmanaged.passUnretained(layer).toOpaque(), Double(scale), 0, 0, 0, 0) != 0 else {
-            return false
+        if back == 0 || backSize != size {
+            if back != 0 { skb_back_free(context, back) }
+            back = skb_back_make(context, Int32(size.width), Int32(size.height))
+            backSize = size
+            shown = nil
         }
+        guard back != 0 else { return nil }
+        // Only the parts that changed are drawn again, when the pixels are those of the list.
+        let bounds = RenderRect(x: origin.x, y: origin.y, width: frame.width, height: frame.height)
+        let isAligned = [origin.x, origin.y, frame.width, frame.height].allSatisfy { ($0 * scale).rounded() == $0 * scale }
+        var areas: [RenderRect]?
+        if let shown, isAligned, shown.origin == origin, shown.scale == scale {
+            let changes = typesetter.changes(in: list, from: shown.list, in: bounds, pixelScale: scale, isWhole: Self.isWhole)
+            if changes.isEmpty, !reading { return nil }
+            if changes != [bounds] { areas = changes }
+        }
+        guard skb_back_begin(context, back, Double(scale)) != 0 else { return nil }
         skb_concat(context, 1, 0, 0, 1, -origin.x, -origin.y)
-        matrix = CGAffineTransform(scaleX: scale, y: scale).translatedBy(x: -origin.x, y: -origin.y)
-        matrices = []
-        alpha = [1]
-        return true
+        let base = CGAffineTransform(scaleX: scale, y: scale).translatedBy(x: -origin.x, y: -origin.y)
+        let count = skb_save_count(context)
+        func start() {
+            matrix = base
+            matrices = []
+            alpha = [1]
+        }
+        if let areas, let first = areas.first {
+            // All the areas at once: what draws in the box around them, when it is a small part of the list.
+            start()
+            skb_save(context)
+            skb_path_reset(context)
+            var (left, top, right, bottom) = (first.x, first.y, first.x + first.width, first.y + first.height)
+            for area in areas {
+                (left, top) = (min(left, area.x), min(top, area.y))
+                (right, bottom) = (max(right, area.x + area.width), max(bottom, area.y + area.height))
+                skb_path_move(context, Float(area.x), Float(area.y))
+                skb_path_line(context, Float(area.x + area.width), Float(area.y))
+                skb_path_line(context, Float(area.x + area.width), Float(area.y + area.height))
+                skb_path_line(context, Float(area.x), Float(area.y + area.height))
+                skb_path_close(context)
+            }
+            skb_clip(context, 0, 0)
+            skb_clear(context)
+            let box = RenderRect(x: left, y: top, width: right - left, height: bottom - top)
+            draw(box.width * box.height < bounds.width * bounds.height / 2 ? typesetter.part(of: list, in: box) : list)
+            skb_restore_to(context, count)
+        } else if areas == nil {
+            start()
+            skb_clear(context)
+            draw(list)
+            skb_restore_to(context, count)
+        }
+        drawnAgain = areas
+        self.shown = (list, origin, scale)
+        let width = Int(size.width), height = Int(size.height)
+        var pixels = reading ? [UInt8](repeating: 0, count: width * height * 4) : []
+        let isShown = pixels.withUnsafeMutableBytes {
+            skb_back_show(context, back, Unmanaged.passUnretained(layer).toOpaque(), reading ? $0.baseAddress : nil, width * 4)
+        }
+        endFrame()
+        return isShown != 0 && reading ? (pixels, width) : nil
     }
 
     private func draw(_ list: RenderDisplayList) {
@@ -118,7 +195,12 @@ import QuartzCore
         let size = layer.drawableSize
         var index = 0
         while index < commands.count {
-            if Self.isDrawn(commands[index]), run(commands[index]) {
+            var command = commands[index]
+            // A layer goes as far as what is in it, so that it is the same whatever part of the window is drawn.
+            if case let .beginLayer(opacity, shadow, nil) = command {
+                command = .beginLayer(opacity: opacity, shadow: shadow, bounds: typesetter.area(ofScopeAt: index, in: list))
+            }
+            if Self.isDrawn(command), run(command) {
                 index += 1
                 continue
             }
@@ -128,18 +210,16 @@ import QuartzCore
         }
     }
 
-    /// Lets go of the textures this frame did not use, and of the pictures no frame drew for a while.
+    /// Lets go of the textures and the pictures no frame drew for a while: a frame only draws what changed.
     private func endFrame() {
         frame += 1
-        if frame % 60 == 0 {
-            for (key, kept) in pictures where frame - kept.frame > 120 {
-                skb_image_free(context, kept.texture)
-                pictures[key] = nil
-            }
+        guard frame % 60 == 0 else { return }
+        for (key, kept) in pictures where frame - kept.frame > 120 {
+            skb_image_free(context, kept.texture)
+            pictures[key] = nil
         }
-        for kept in apart where !kept.used && kept.image != 0 { skb_image_free(context, kept.image) }
-        apart.removeAll { !$0.used }
-        for index in apart.indices { apart[index].used = false }
+        for kept in apart where frame - kept.frame > 120 && kept.image != 0 { skb_image_free(context, kept.image) }
+        apart.removeAll { frame - $0.frame > 120 }
     }
 
     // MARK: What Skia draws
@@ -341,15 +421,18 @@ import QuartzCore
             skb_clip(context, rule == .evenOdd ? 1 : 0, 0)
         case let .opacity(o):
             alpha[alpha.count - 1] = a * o
-        case let .beginLayer(opacity, shadow?, _):
+        case let .beginLayer(opacity, shadow?, bounds):
+            let (x, y, w, h) = layerBounds(bounds)
             // Its blur is a radius of CoreGraphics, twice the deviation of the Gaussian.
-            skb_save_layer_shadow(context, Float(opacity), Float(shadow.offset.x), Float(shadow.offset.y), Float(shadow.blur / 2),
+            skb_save_layer_shadow(context, Float(opacity), x, y, w, h, Float(shadow.offset.x), Float(shadow.offset.y),
+                                  Float(shadow.blur / 2),
                                   Float(shadow.color.red), Float(shadow.color.green), Float(shadow.color.blue),
                                   Float(shadow.color.alpha))
             alpha.append(1)
             matrices.append(matrix)
-        case let .beginLayer(opacity, nil, _):
-            skb_save_layer(context, Float(opacity))
+        case let .beginLayer(opacity, nil, bounds):
+            let (x, y, w, h) = layerBounds(bounds)
+            skb_save_layer(context, Float(opacity), x, y, w, h)
             alpha.append(1)
             matrices.append(matrix)
         default:
@@ -398,6 +481,13 @@ import QuartzCore
         return texture
     }
 
+    /// The rectangle a layer goes as far as, with a pixel around for the smoothed edges; zeros when it has none.
+    private func layerBounds(_ bounds: RenderRect?) -> (Float, Float, Float, Float) {
+        guard let bounds, bounds.width > 0, bounds.height > 0 else { return (0, 0, 0, 0) }
+        let pixel = 1 / max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d), 0.01)
+        return (Float(bounds.x - pixel), Float(bounds.y - pixel), Float(bounds.width + 2 * pixel), Float(bounds.height + 2 * pixel))
+    }
+
     private static func isColor(_ paint: RenderPaint) -> Bool {
         if case .color = paint { return true }
         return false
@@ -418,13 +508,13 @@ import QuartzCore
     private func drawApart(_ commands: ArraySlice<RenderCommand>, size: CGSize) {
         let a = Float(alpha.last ?? 1)
         if let index = apart.firstIndex(where: { $0.commands.count == commands.count && $0.matrix == matrix && $0.commands == commands }) {
-            apart[index].used = true
+            apart[index].frame = frame
             let kept = apart[index]
             if kept.image != 0 { skb_image_draw(context, kept.image, kept.x, kept.y, kept.width, kept.height, a) }
             return
         }
         let width = Int(size.width), height = Int(size.height)
-        var kept = Apart(commands: commands, matrix: matrix)
+        var kept = Apart(commands: commands, matrix: matrix, frame: frame)
         defer { apart.append(kept) }
         guard width > 0, height > 0, let sRGB = CGColorSpace(name: CGColorSpace.sRGB),
               let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
