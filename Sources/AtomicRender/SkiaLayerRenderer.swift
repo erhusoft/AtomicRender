@@ -56,6 +56,13 @@ import QuartzCore
         var used = true
     }
     private var apart: [Apart] = []
+    /// What lays out text as CoreGraphics does, and decodes pictures.
+    private lazy var typesetter = drawingApart()
+    /// The fonts of Skia for the fonts of the runs, which are kept so that they are the same.
+    private var fonts: [ObjectIdentifier: (font: CTFont, id: Int32)] = [:]
+    /// The pictures put on the GPU, with the frame each was last drawn in.
+    private var pictures: [ObjectIdentifier: (image: CGImage, texture: Int32, frame: Int)] = [:]
+    private var frame = 0
 
     private init(gpu: GPU, drawingApart: @escaping () -> NativeMacRenderer) {
         context = gpu.context
@@ -121,8 +128,15 @@ import QuartzCore
         }
     }
 
-    /// Lets go of the textures this frame did not use.
+    /// Lets go of the textures this frame did not use, and of the pictures no frame drew for a while.
     private func endFrame() {
+        frame += 1
+        if frame % 60 == 0 {
+            for (key, kept) in pictures where frame - kept.frame > 120 {
+                skb_image_free(context, kept.texture)
+                pictures[key] = nil
+            }
+        }
         for kept in apart where !kept.used && kept.image != 0 { skb_image_free(context, kept.image) }
         apart.removeAll { !$0.used }
         for index in apart.indices { apart[index].used = false }
@@ -135,10 +149,16 @@ import QuartzCore
         switch command {
         case let .fill(_, paint, _), let .stroke(_, paint, _):
             return isDrawn(paint)
-        case let .text(text, rect):
-            return text.runs.isEmpty && (text.design == .default || text.design == .monospaced) && text.gradient == nil
-                && text.width == 0 && text.kerning == 0 && !text.isUnderlined && !text.isStrikethrough
-                && !text.lowercaseSmallCaps && !text.uppercaseSmallCaps && rect.height < text.fontSize * 1.9
+        case let .text(text, _):
+            // The text that has more than letters is seen once it is laid out.
+            return text.gradient == nil && !text.isUnderlined && !text.isStrikethrough
+        case let .image(image, _):
+            // Files, data and bitmaps, as they are; symbols, tints and slices are drawn apart.
+            guard image.tint == nil, image.slices == nil, image.symbolInk == nil, image.isAntialiased else { return false }
+            switch image.source {
+            case .encoded, .file, .bitmap: return true
+            case .named, .systemSymbol: return false
+            }
         case .save, .restore, .transform, .clip, .clipAliased, .opacity, .endLayer:
             return true
         case .beginLayer:
@@ -247,20 +267,6 @@ import QuartzCore
         }
     }
 
-    /// Whether the system has each font asked for by name; one it does not have is the system's, as in the text layout.
-    private static var fontExists: [String: Bool] = [:]
-    /// The weights of CSS and the ones of CoreText that match them.
-    private static let weights: [(Double, Double)] = [(100, -0.8), (200, -0.6), (300, -0.4), (400, 0), (500, 0.23),
-                                                      (600, 0.3), (700, 0.4), (800, 0.56), (900, 0.62)]
-
-    private static func exists(_ name: String) -> Bool {
-        if let known = fontExists[name] { return known }
-        let font = CTFontCreateWithName(name as CFString, 12, nil)
-        let exists = CTFontCopyPostScriptName(font) as String == name || CTFontCopyFamilyName(font) as String == name
-        fontExists[name] = exists
-        return exists
-    }
-
     private static func cap(_ cap: RenderStroke.LineCap) -> Int32 { cap == .round ? 1 : cap == .square ? 2 : 0 }
 
     /// Draws `command`; false when it is to be drawn apart.
@@ -298,19 +304,24 @@ import QuartzCore
             build(path)
             stroke(style, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
         case let .text(text, rect):
-            let weight = text.weight.map { w in Self.weights.min { abs($0.0 - w) < abs($1.0 - w) }!.1 } ?? (text.isBold ? 0.4 : 0)
-            let align: Int32 = text.alignment == .center ? 1 : text.alignment == .trailing ? 2 : 0
-            var string = text.string
-            let name = text.fontName.flatMap { Self.exists($0) ? $0 : nil }
-            let drawn = string.withUTF8 { utf8 in
-                utf8.withMemoryRebound(to: CChar.self) { chars in
-                    skb_text(context, chars.baseAddress, chars.count, name, text.design == .monospaced ? 1 : 0,
-                             Float(text.fontSize), Float(weight), text.isItalic ? 1 : 0,
-                             Float(rect.x), Float(rect.y), Float(rect.width), Float(rect.height), align,
-                             Float(text.color.red), Float(text.color.green), Float(text.color.blue), Float(text.color.alpha * a))
-                }
+            guard let laid = typesetter.glyphRuns(of: text, in: rect) else { return false }
+            if let cut = laid.cut {
+                skb_save(context)
+                skb_path_reset(context)
+                skb_path_move(context, Float(rect.x), Float(rect.y - 1_000_000))
+                skb_path_line(context, Float(rect.x + cut), Float(rect.y - 1_000_000))
+                skb_path_line(context, Float(rect.x + cut), Float(rect.y + 1_000_000))
+                skb_path_line(context, Float(rect.x), Float(rect.y + 1_000_000))
+                skb_path_close(context)
+                skb_clip(context, 0, 1)
             }
-            return drawn != 0
+            for run in laid.runs { draw(run, at: rect, alpha: a) }
+            if laid.cut != nil { skb_restore(context) }
+        case let .image(image, rect):
+            guard let picture = picture(of: image) else { return false }
+            let quality: Int32 = switch image.interpolation { case .nearest: 0; case .low: 1; case .medium: 2; case .high: 3 }
+            skb_image_draw_in(context, picture, Float(rect.x), Float(rect.y), Float(rect.width), Float(rect.height), Float(a),
+                              quality)
         case .save:
             skb_save(context)
             alpha.append(a)
@@ -345,6 +356,46 @@ import QuartzCore
             return false
         }
         return true
+    }
+
+    /// Draws the glyphs of a run of a text in `rect`.
+    private func draw(_ run: RenderTextLayout.GlyphRun, at rect: RenderRect, alpha: Double) {
+        let key = ObjectIdentifier(run.font)
+        let font: Int32
+        if let kept = fonts[key] { font = kept.id } else {
+            if fonts.count > 4096 { fonts.removeAll() }
+            font = skb_font(context, Unmanaged.passUnretained(run.font).toOpaque())
+            fonts[key] = (run.font, font)
+        }
+        let (r, g, b, a) = run.rgba
+        run.glyphs.withUnsafeBufferPointer { glyphs in
+            run.positions.withUnsafeBytes { places in
+                skb_glyphs(context, font, glyphs.baseAddress, places.baseAddress?.assumingMemoryBound(to: Double.self),
+                           Int32(glyphs.count), Float(rect.x), Float(rect.y), r, g, b, a * Float(alpha))
+            }
+        }
+    }
+
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    /// The texture of the picture of `image`, put on the GPU the first time.
+    private func picture(of image: RenderImage) -> Int32? {
+        guard let native = typesetter.picture(of: image) else { return nil }
+        let key = ObjectIdentifier(native)
+        if let kept = pictures[key] {
+            pictures[key]?.frame = frame
+            return kept.texture
+        }
+        let width = native.width, height = native.height
+        guard width > 0, height > 0, width <= 16384, height <= 16384,
+              let bitmap = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width * 4,
+                                     space: Self.sRGB, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue),
+              let data = bitmap.data else { return nil }
+        bitmap.draw(native, in: CGRect(x: 0, y: 0, width: width, height: height))
+        let texture = skb_picture_make(context, data, Int32(width), Int32(height), width * 4)
+        guard texture != 0 else { return nil }
+        pictures[key] = (native, texture, frame)
+        return texture
     }
 
     private static func isColor(_ paint: RenderPaint) -> Bool {

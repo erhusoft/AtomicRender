@@ -1,5 +1,7 @@
 #if os(macOS)
 import CoreGraphics
+import Foundation
+import ImageIO
 import Testing
 @testable import AtomicRender
 
@@ -153,7 +155,87 @@ struct SkiaLayerRendererTests {
         let (native, skia) = try pixels(list, width: 160, height: 30, scale: 2)
         // Only the edges of the letters are smoothed apart.
         let apart = difference(native, skia)
-        #expect(apart.mean < 6 && apart.far < 0.045, "\(apart)")
+        #expect(apart.mean < 2.5 && apart.far < 0.025, "\(apart)")
+    }
+
+    private func textPixels(_ text: RenderText, width: Double, height: Double) throws -> (mean: Double, far: Double) {
+        let list = RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: width, height: height)), paint: .color(.white)),
+            .text(text, in: .init(x: 4, y: 4, width: width - 8, height: height - 8)),
+        ])
+        let (native, skia) = try pixels(list, width: Int(width), height: Int(height), scale: 2)
+        return difference(native, skia)
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func textOfManyStylesIsSetAsCoreGraphicsSetsIt() throws {
+        var text = RenderText("Plain bold italic red mono", fontSize: 15)
+        var bold = RenderTextRun(location: 6, length: 4)
+        bold.weight = 700
+        var italic = RenderTextRun(location: 11, length: 6)
+        italic.isItalic = true
+        italic.fontSize = 19
+        var red = RenderTextRun(location: 18, length: 3)
+        red.color = .init(red: 0.9, green: 0.1, blue: 0.1)
+        var mono = RenderTextRun(location: 22, length: 4)
+        mono.design = .monospaced
+        text.runs = [bold, italic, red, mono]
+        let apart = try textPixels(text, width: 260, height: 34)
+        #expect(apart.mean < 3 && apart.far < 0.025, "\(apart)")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func textOfManyLinesAndCutShortIsSetAsCoreGraphicsSetsIt() throws {
+        let words = "Skia draws the letters CoreText sets, line by line, as CoreGraphics would draw them here."
+        var wrapped = RenderText(words, fontSize: 13, alignment: .center)
+        wrapped.lineLimit = 3
+        let lines = try textPixels(wrapped, width: 180, height: 70)
+        #expect(lines.mean < 4 && lines.far < 0.04, "lines: \(lines)")
+        var cut = RenderText(words, fontSize: 13)
+        cut.lineLimit = 1
+        let short = try textPixels(cut, width: 140, height: 26)
+        #expect(short.mean < 3 && short.far < 0.03, "cut short: \(short)")
+    }
+
+    /// A picture of 40 by 30 pixels, with colors and clear parts.
+    private func picture() throws -> CGImage {
+        let bitmap = try #require(CGContext(data: nil, width: 40, height: 30, bitsPerComponent: 8, bytesPerRow: 160,
+                                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue))
+        for y in 0..<30 {
+            for x in 0..<40 where (x / 5 + y / 5) % 3 != 2 {
+                bitmap.setFillColor(CGColor(srgbRed: Double(x) / 40, green: Double(y) / 30, blue: 0.6, alpha: (x + y) % 2 == 0 ? 1 : 0.6))
+                bitmap.fill(CGRect(x: x, y: y, width: 1, height: 1))
+            }
+        }
+        return try #require(bitmap.makeImage())
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func picturesAreDrawnAsCoreGraphicsDrawsThem() throws {
+        let native = try picture()
+        let png = NSMutableData()
+        let destination = try #require(CGImageDestinationCreateWithData(png, "public.png" as CFString, 1, nil))
+        CGImageDestinationAddImage(destination, native, nil)
+        #expect(CGImageDestinationFinalize(destination))
+        let cases: [(String, RenderImage, RenderRect, Double)] = [
+            // One pixel of the picture to one of the screen, at 2×.
+            ("bitmap", .init(source: .bitmap(.init(native: native))), .init(x: 10, y: 8, width: 20, height: 15), 1),
+            ("data", .init(source: .encoded(png as Data)), .init(x: 10, y: 8, width: 20, height: 15), 1),
+            ("nearest", .init(source: .bitmap(.init(native: native)), interpolation: .nearest), .init(x: 4, y: 4, width: 80, height: 60), 1),
+            // Larger and smaller, smoothed: larger, CoreGraphics smooths nearly as Catmull-Rom does.
+            ("larger", .init(source: .bitmap(.init(native: native)), interpolation: .medium), .init(x: 4, y: 4, width: 80, height: 60), 3),
+            ("larger high", .init(source: .bitmap(.init(native: native))), .init(x: 4, y: 4, width: 80, height: 60), 3),
+            ("larger low", .init(source: .bitmap(.init(native: native)), interpolation: .low), .init(x: 4, y: 4, width: 80, height: 60), 3),
+            ("smaller", .init(source: .bitmap(.init(native: native))), .init(x: 30, y: 30, width: 10, height: 7.5), 1),
+            ("smaller medium", .init(source: .bitmap(.init(native: native)), interpolation: .medium), .init(x: 30, y: 30, width: 10, height: 7.5), 1),
+        ]
+        for (name, image, rect, limit) in cases {
+            let list = RenderDisplayList(commands: [.opacity(0.8), .image(image, in: rect)])
+            let (drawn, skia) = try pixels(list, width: 90, height: 70, scale: 2)
+            let apart = difference(drawn, skia)
+            #expect(apart.mean < limit, "\(name): \(apart)")
+        }
     }
 }
 #endif
