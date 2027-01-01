@@ -1271,16 +1271,35 @@ import ImageIO
         let height: Int
     }
 
-    private struct CachedTextLayout {
+    private final class CachedTextLayout {
         let lines: RenderTextLayout.Lines
         let layout: RenderTextLayout
         /// Where the text is drawn, from its corner.
         let ink: CGRect
+        let color: CGColor
+        /// Its letters as runs of glyphs, for what draws them itself.
+        lazy var glyphRuns = layout.glyphRuns(of: lines, color: color)
 
-        init(_ layout: RenderTextLayout, width: Double) {
+        init(_ layout: RenderTextLayout, width: Double, color: CGColor) {
             self.layout = layout
+            self.color = color
             lines = layout.lines(width: width)
             ink = layout.ink(of: lines)
+        }
+    }
+
+    /// The letters of `text` laid out in `rect` as they are drawn here, from the corner of `rect`, and the width they are
+    /// cut at; nil when the text has more than letters.
+    func glyphRuns(of text: RenderText, in rect: RenderRect) -> (runs: [RenderTextLayout.GlyphRun], cut: Double?)? {
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return ([], nil) }
+        return layout(for: text, in: rect).glyphRuns
+    }
+
+    /// The picture of a file, of data or of a bitmap, as it is drawn here; nil for other images.
+    func picture(of image: RenderImage) -> CGImage? {
+        switch image.source {
+        case .encoded, .file, .bitmap: imageResolver?(image.source) ?? Self.decoded(image.source)
+        case .named, .systemSymbol: nil
         }
     }
 
@@ -1290,11 +1309,12 @@ import ImageIO
     /// The lines of `text` as they are drawn in `rect`.
     private func layout(for text: RenderText, in rect: RenderRect) -> CachedTextLayout {
         let resolvedColor = textColorResolver(text.color)
-        let color = resolvedColor.cgColor
         func build() -> CachedTextLayout {
+            // Only made when it is laid out.
+            let color = resolvedColor.cgColor
             let (layout, width) = RenderTextLayout.placed(text, width: rect.width, height: rect.height, color: color,
                                                           resolve: textColorResolver)
-            return CachedTextLayout(layout, width: width)
+            return CachedTextLayout(layout, width: width, color: color)
         }
         // The colors of the parts are not in the key.
         guard keepsColors || text.runs.isEmpty else { return build() }
@@ -1455,6 +1475,26 @@ import ImageIO
     }
 
     /// Resolves images that can be drawn at any size for the pixels `size` covers in `context`.
+    /// The picture of a file, of data or of a bitmap, decoded once.
+    private static func decoded(_ source: RenderImage.Source) -> CGImage? {
+        switch source {
+        case let .encoded(data):
+            if let cached = decodedImageCache[source] { return cached }
+            guard let decoded = CGImageSourceCreateWithData(data as CFData, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) else { return nil }
+            decodedImageCache.keep(decoded, for: source, cost: max(1, decoded.bytesPerRow * decoded.height))
+            return decoded
+        case let .file(url):
+            if let cached = decodedImageCache[source] { return cached }
+            guard let decoded = CGImageSourceCreateWithURL(url as CFURL, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) else { return nil }
+            decodedImageCache.keep(decoded, for: source, cost: max(1, decoded.bytesPerRow * decoded.height))
+            return decoded
+        case let .bitmap(bitmap):
+            return CFGetTypeID(bitmap.native) == CGImage.typeID ? unsafeDowncast(bitmap.native, to: CGImage.self) : nil
+        case .named, .systemSymbol:
+            return nil
+        }
+    }
+
     private func resolve(_ image: RenderImage, size: RenderRect, in context: CGContext) -> CGImage? {
         let ctm = context.ctm
         let sx = max(1, hypot(ctm.a, ctm.b))
@@ -1476,18 +1516,8 @@ import ImageIO
         }
         let weight = image.symbolWeight
         switch image.source {
-        case let .encoded(data):
-            if let cached = Self.decodedImageCache[image.source] { return cached }
-            guard let decoded = CGImageSourceCreateWithData(data as CFData, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) else { return nil }
-            Self.decodedImageCache.keep(decoded, for: image.source, cost: max(1, decoded.bytesPerRow * decoded.height))
-            return decoded
-        case let .file(url):
-            if let cached = Self.decodedImageCache[image.source] { return cached }
-            guard let decoded = CGImageSourceCreateWithURL(url as CFURL, nil).flatMap({ CGImageSourceCreateImageAtIndex($0, 0, nil) }) else { return nil }
-            Self.decodedImageCache.keep(decoded, for: image.source, cost: max(1, decoded.bytesPerRow * decoded.height))
-            return decoded
-        case let .bitmap(bitmap):
-            return CFGetTypeID(bitmap.native) == CGImage.typeID ? unsafeDowncast(bitmap.native, to: CGImage.self) : nil
+        case .encoded, .file, .bitmap:
+            return Self.decoded(image.source)
         case let .named(name, bundlePath):
             let bundle = bundlePath.flatMap(Bundle.init(path:)) ?? .main
             let image = bundle.image(forResource: NSImage.Name(name)) ?? NSImage(named: NSImage.Name(name))

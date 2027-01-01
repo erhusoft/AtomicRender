@@ -377,6 +377,45 @@ struct RenderTextLayout {
     }
     typealias Lines = [Line]
 
+    /// A run of letters of one font and one color, with the places of its glyphs from the top left corner of the text, y
+    /// down.
+    struct GlyphRun {
+        let font: CTFont
+        let glyphs: [CGGlyph]
+        let positions: [CGPoint]
+        /// Its color in sRGB, red, green, blue and alpha, not premultiplied.
+        let rgba: (Float, Float, Float, Float)
+    }
+
+    /// The letters of `lines` as runs of glyphs, and the width the text is cut at; nil when the lines have more than
+    /// letters (backgrounds, lines under or through them, images, gradients) or letters set slanted or turned.
+    private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
+
+    func glyphRuns(of lines: Lines, color: CGColor) -> (runs: [GlyphRun], cut: Double?)? {
+        guard decorations.isEmpty, images.isEmpty, gradients.isEmpty, !text.isUnderlined, !text.isStrikethrough else { return nil }
+        var runs: [GlyphRun] = []
+        for shown in lines {
+            for run in CTLineGetGlyphRuns(shown.line) as! [CTRun] {
+                let count = CTRunGetGlyphCount(run)
+                guard count > 0 else { continue }
+                let look = Look(run)
+                let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName as String] as CFTypeRef?
+                guard !look.isUnderlined, CTRunGetTextMatrix(run).isIdentity, let font, CFGetTypeID(font) == CTFontGetTypeID()
+                else { return nil }
+                var glyphs = [CGGlyph](repeating: 0, count: count)
+                var places = [CGPoint](repeating: .zero, count: count)
+                CTRunGetGlyphs(run, CFRange(location: 0, length: 0), &glyphs)
+                CTRunGetPositions(run, CFRange(location: 0, length: 0), &places)
+                // The runs are drawn up from the baseline.
+                let positions = places.map { CGPoint(x: shown.origin.x + $0.x, y: shown.origin.y - $0.y) }
+                let inRGB = (look.color ?? color).converted(to: Self.sRGB, intent: .defaultIntent, options: nil)?.components ?? []
+                let rgba = inRGB.count == 4 ? (Float(inRGB[0]), Float(inRGB[1]), Float(inRGB[2]), Float(inRGB[3])) : (0, 0, 0, 1)
+                runs.append(GlyphRun(font: unsafeDowncast(font, to: CTFont.self), glyphs: glyphs, positions: positions, rgba: rgba))
+            }
+        }
+        return (runs, lines.last?.cut)
+    }
+
     /// Where `lines` are drawn, from the top left corner of the text, y down.
     func ink(of lines: Lines) -> CGRect {
         lines.reduce(CGRect.null) { all, line in
