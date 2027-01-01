@@ -8,6 +8,13 @@ extension RenderDisplayList {
     /// list. `extent` is where a text set in a rectangle draws, which may be more than that.
     public func changes(from old: RenderDisplayList, in bounds: RenderRect, pixelScale: Double = 1,
                         extent: @escaping RenderTextExtent = RenderText.extent(of:in:)) -> [RenderRect] {
+        changes(from: old, in: bounds, pixelScale: pixelScale, extent: extent, isWhole: \.isIndivisible)
+    }
+
+    /// As `changes(from:in:pixelScale:extent:)`, where `isWhole` says what opens a group, or is a drawing, that is drawn
+    /// whole or not at all.
+    func changes(from old: RenderDisplayList, in bounds: RenderRect, pixelScale: Double, extent: @escaping RenderTextExtent,
+                 isWhole: (RenderCommand) -> Bool) -> [RenderRect] {
         var comparison = Comparison(old: old.commands, new: commands, extent: extent)
         comparison.run()
         guard !comparison.region.rects.isEmpty else { return [] }
@@ -22,7 +29,7 @@ extension RenderDisplayList {
         }
         var rects = comparison.region.rects.compactMap(onPixels)
         // What cannot be drawn in part is drawn whole, which may reach another.
-        var whole = indivisible(extent: extent).compactMap(onPixels)
+        var whole = indivisible(extent: extent, isWhole: isWhole).compactMap(onPixels)
         var isGrowing = true
         while isGrowing {
             isGrowing = false
@@ -69,8 +76,8 @@ extension RenderDisplayList {
     }
 
     /// Where things are drawn that come out different, if only by a little, when a part of them is left out.
-    private func indivisible(extent: @escaping RenderTextExtent) -> [RenderRect] {
-        guard commands.contains(where: \.isIndivisible) else { return [] }
+    private func indivisible(extent: @escaping RenderTextExtent, isWhole: (RenderCommand) -> Bool) -> [RenderRect] {
+        guard commands.contains(where: isWhole) else { return [] }
         var place = RenderPlace(extent: extent)
         var found: [RenderRect] = []
         // How many scopes are open in the group being gone through, and all that is drawn in it.
@@ -81,7 +88,7 @@ extension RenderDisplayList {
                 if command.opensScope { depth += 1 } else if command.closesScope { depth -= 1 }
                 if let more = place.area(of: command) { area = area?.union(more) ?? more }
                 if depth == 0, let area { found.append(area) }
-            } else if command.isIndivisible {
+            } else if isWhole(command) {
                 if command.opensScope {
                     (depth, area) = (1, nil)
                 } else if let alone = place.area(of: command) {

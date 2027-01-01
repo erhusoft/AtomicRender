@@ -386,6 +386,22 @@ import ImageIO
         list.changes(from: old, in: bounds, pixelScale: pixelScale, extent: extent)
     }
 
+    /// As `changes(in:from:in:pixelScale:)`, where `isWhole` says what is drawn whole or not at all.
+    func changes(in list: RenderDisplayList, from old: RenderDisplayList, in bounds: RenderRect, pixelScale: Double,
+                 isWhole: (RenderCommand) -> Bool) -> [RenderRect] {
+        list.changes(from: old, in: bounds, pixelScale: pixelScale, extent: extent, isWhole: isWhole)
+    }
+
+    /// How far what is in the group that opens at `index` of `list` draws.
+    func area(ofScopeAt index: Int, in list: RenderDisplayList) -> RenderRect? {
+        list.area(inScopeAt: index, extent: extent)
+    }
+
+    /// What of `list` draws in `area`: the whole list when it is very long.
+    func part(of list: RenderDisplayList, in area: RenderRect) -> RenderDisplayList {
+        list.commands.count > 4000 ? list : list.part(in: area, extent: extent)
+    }
+
     /// Draws `list` again in `area`, which is on whole pixels, over what there was.
     public func render(_ list: RenderDisplayList, onlyIn area: RenderRect, of target: CGContext) throws {
         target.saveGState()
