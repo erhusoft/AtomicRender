@@ -40,7 +40,7 @@ struct SkiaResolvedImage {
     var context: OpaquePointer { get }
     var supportsShaders: Bool { get }
     func spaceChanged(to space: Int32)
-    func textExtent(of text: RenderText, in rect: RenderRect) -> RenderRect
+    var textExtentProvider: RenderTextExtent { get }
     func drawText(_ text: RenderText, in rect: RenderRect, core: SkiaRendererCore) -> Bool
     func drawControl(_ control: RenderControl, in rect: RenderRect, core: SkiaRendererCore) -> Bool
     func resolveImage(_ image: RenderImage, in rect: RenderRect, matrix: RenderTransform, scale: Double, frame: Int) -> SkiaResolvedImage?
@@ -241,7 +241,7 @@ struct SkiaResolvedImage {
         let isAligned = [origin.x, origin.y, width, height].allSatisfy { ($0 * scale).rounded() == $0 * scale }
         var areas: [RenderRect]?
         scrolledLastFrame = nil
-        let extent: RenderTextExtent = { [host] text, rect in host.textExtent(of: text, in: rect) }
+        let extent = host.textExtentProvider
         if let shown, isAligned, shown.scale == scale {
             if shown.origin != origin, list == shown.list {
                 // Whole-viewport origin shift by integer device pixels: blit the overlap and repaint only the exposed strip(s).
@@ -366,7 +366,7 @@ struct SkiaResolvedImage {
 
     private func draw(_ list: RenderDisplayList) {
         let commands = list.commands
-        let extent: RenderTextExtent = { [host] text, rect in host.textExtent(of: text, in: rect) }
+        let extent = host.textExtentProvider
         var index = 0
         while index < commands.count {
             // A layer goes as far as what is in it, so that it is the same whatever part of the window is drawn.
@@ -550,7 +550,7 @@ struct SkiaResolvedImage {
     }
 
     /// Makes the fills and strokes that follow paint the gradient `paint`, until `skb_shader_clear`.
-    private func setShader(_ paint: borrowing RenderPaint) {
+    func setShader(_ paint: borrowing RenderPaint) {
         func stops(_ list: [RenderGradientStop], _ set: (UnsafePointer<Float>, UnsafePointer<Float>, Int32) -> Void) {
             stopColors.removeAll(keepingCapacity: true)
             stopLocations.removeAll(keepingCapacity: true)

@@ -38,9 +38,7 @@ import QuartzCore
         layer?.colorspace = space == 1 ? Self.displayP3 : Self.sRGB
     }
 
-    func textExtent(of text: RenderText, in rect: RenderRect) -> RenderRect {
-        typesetter.extent(of: text, in: rect)
-    }
+    var textExtentProvider: RenderTextExtent { typesetter.extent(of:in:) }
 
     private static func cgMatrix(_ m: RenderTransform) -> CGAffineTransform {
         CGAffineTransform(a: m.a, b: m.b, c: m.c, d: m.d, tx: m.tx, ty: m.ty)
@@ -86,38 +84,91 @@ import QuartzCore
             return true
         }
         // Line by line: backgrounds, plain letters, plain/own-colored underlines, inline images, and plain/own-colored strikethroughs.
-        var runs = laid.runs.filter { $0.gradient < 0 }[...]
-        var under = strips.filter(\.isUnder)[...]
-        var over = strips.filter { !$0.isUnder && $0.gradient < 0 }[...]
-        var underlinePics = underlines.filter { $0.gradient < 0 }[...]
-        var inlines = inlinePictures.filter { $0.gradient < 0 }[...]
-        let last = max(runs.last?.line ?? -1, under.last?.line ?? -1, over.last?.line ?? -1,
-                       underlinePics.last?.line ?? -1, inlines.last?.line ?? -1)
+        var last = -1
+        for run in laid.runs where run.gradient < 0 { if run.line > last { last = run.line } }
+        for strip in strips where strip.isUnder || strip.gradient < 0 { if strip.line > last { last = strip.line } }
+        for u in underlines where u.gradient < 0 { if u.line > last { last = u.line } }
+        for item in inlinePictures where item.gradient < 0 { if item.line > last { last = item.line } }
         let isAxisAligned = matrix.b == 0 && matrix.c == 0 && matrix.a > 0 && matrix.d > 0
         if last >= 0 {
+            var rIdx = 0, uIdx = 0, pIdx = 0, iIdx = 0, oIdx = 0
+            let rCount = laid.runs.count, sCount = strips.count, pCount = underlines.count, iCount = inlinePictures.count
             for line in 0...last {
-                while let strip = under.first, strip.line == line { fillStrip(strip, at: rect, alpha: a); under.removeFirst() }
-                while let run = runs.first, run.line == line { drawGlyphRun(run, at: rect, matrix: matrix, alpha: a); runs.removeFirst() }
-                while let underline = underlinePics.first, underline.line == line {
-                    if let tex = texture(of: underline.image, frame: core.frame) {
+                while uIdx < sCount {
+                    let strip = strips[uIdx]
+                    if !strip.isUnder { uIdx += 1; continue }
+                    if strip.line > line { break }
+                    if strip.line == line { fillStrip(strip, at: rect, alpha: a) }
+                    uIdx += 1
+                }
+                while rIdx < rCount {
+                    let run = laid.runs[rIdx]
+                    if run.gradient >= 0 { rIdx += 1; continue }
+                    if run.line > line { break }
+                    if run.line == line { drawGlyphRun(run, at: rect, matrix: matrix, alpha: a) }
+                    rIdx += 1
+                }
+                while pIdx < pCount {
+                    let underline = underlines[pIdx]
+                    if underline.gradient >= 0 { pIdx += 1; continue }
+                    if underline.line > line { break }
+                    if underline.line == line, let tex = texture(of: underline.image, frame: core.frame) {
                         let place = underline.place
                         let quality: Int32 = isAxisAligned ? 0 : 2
                         skb_image_draw_part(context, tex, 0, 0, 0, 0, Float(place.x), Float(place.y), Float(place.width),
                                             Float(place.height), Float(a), quality, 1, 0, 0, 0, -1, 0, 0)
                     }
-                    underlinePics.removeFirst()
+                    pIdx += 1
                 }
-                while let item = inlines.first, item.line == line {
-                    let place = RenderRect(x: rect.x + item.rect.x, y: rect.y + item.rect.y,
-                                           width: item.rect.width, height: item.rect.height)
-                    _ = core.run(.image(item.image, in: place))
-                    inlines.removeFirst()
+                while iIdx < iCount {
+                    let item = inlinePictures[iIdx]
+                    if item.gradient >= 0 { iIdx += 1; continue }
+                    if item.line > line { break }
+                    if item.line == line {
+                        let place = RenderRect(x: rect.x + item.rect.x, y: rect.y + item.rect.y,
+                                               width: item.rect.width, height: item.rect.height)
+                        _ = core.run(.image(item.image, in: place))
+                    }
+                    iIdx += 1
                 }
-                while let strip = over.first, strip.line == line { fillStrip(strip, at: rect, alpha: a); over.removeFirst() }
+                while oIdx < sCount {
+                    let strip = strips[oIdx]
+                    if strip.isUnder || strip.gradient >= 0 { oIdx += 1; continue }
+                    if strip.line > line { break }
+                    if strip.line == line { fillStrip(strip, at: rect, alpha: a) }
+                    oIdx += 1
+                }
             }
         }
         // The letters (and gradient-colored underlines/images/strikethroughs) in black, and the gradient only where they are.
         for fill in gradients {
+            let hasInlines = inlinePictures.contains { $0.gradient == fill.index }
+            if !hasInlines, a >= 1, (core.modes.last ?? SkiaRendererCore.over) == SkiaRendererCore.over,
+               Self.isOpaqueGradient(fill.paint) {
+                skb_save(context)
+                skb_concat(context, 1, 0, 0, 1, rect.x, rect.y)
+                core.setShader(fill.paint)
+                for glyphs in laid.runs where glyphs.gradient == fill.index {
+                    drawGlyphRun(glyphs, originX: 0, originY: 0, baselineOriginY: rect.y, matrix: matrix, alpha: 1)
+                }
+                for underline in underlines where underline.gradient == fill.index {
+                    if let tex = texture(of: underline.image, frame: core.frame) {
+                        let place = underline.place
+                        let quality: Int32 = isAxisAligned ? 0 : 2
+                        skb_image_draw_part(context, tex, 0, 0, 0, 0,
+                                            Float(place.x - rect.x), Float(place.y - rect.y),
+                                            Float(place.width), Float(place.height),
+                                            1, quality, 1, 0, 0, 0, -1, 0, 0)
+                    }
+                }
+                for strip in strips where !strip.isUnder && strip.gradient == fill.index {
+                    skb_rect(context, Float(strip.rect.minX), Float(strip.rect.minY),
+                             Float(strip.rect.width), Float(strip.rect.height), 0, 0, 0, 1)
+                }
+                skb_shader_clear(context)
+                skb_restore(context)
+                continue
+            }
             let area = fill.area.offsetBy(dx: rect.x, dy: rect.y)
             _ = core.run(.beginLayer(opacity: a, shadow: nil,
                                      bounds: RenderRect(x: area.minX, y: area.minY, width: area.width, height: area.height)))
@@ -149,7 +200,23 @@ import QuartzCore
         return true
     }
 
+    private static func isOpaqueGradient(_ paint: RenderPaint) -> Bool {
+        switch paint {
+        case let .linearGradient(stops, _, _),
+             let .radialGradient(stops, _, _, _, _),
+             let .conicGradient(stops, _, _):
+            return !stops.isEmpty && stops.allSatisfy { $0.color.alpha >= 1 }
+        case .color, .shader:
+            return false
+        }
+    }
+
     private func drawGlyphRun(_ run: RenderTextLayout.GlyphRun, at rect: RenderRect, matrix: RenderTransform, alpha: Double) {
+        drawGlyphRun(run, originX: rect.x, originY: rect.y, baselineOriginY: rect.y, matrix: matrix, alpha: alpha)
+    }
+
+    private func drawGlyphRun(_ run: RenderTextLayout.GlyphRun, originX: Double, originY: Double, baselineOriginY: Double,
+                              matrix: RenderTransform, alpha: Double) {
         let key = ObjectIdentifier(run.font)
         let font: Int32
         if let kept = fonts[key] { font = kept.id } else {
@@ -159,15 +226,15 @@ import QuartzCore
         }
         let (r, g, b, a) = run.rgba
         // CoreGraphics takes a baseline down to a whole pixel, where Skia takes it to the nearest one.
-        var y = rect.y
+        var y = originY
         if let first = run.positions.first, matrix.b == 0, matrix.c == 0, matrix.d > 0 {
-            let device = matrix.d * (rect.y + first.y) + matrix.ty
+            let device = matrix.d * (baselineOriginY + first.y) + matrix.ty
             y += ((device - 0.001).rounded(.up) - device) / matrix.d
         }
         run.glyphs.withUnsafeBufferPointer { glyphs in
             run.positions.withUnsafeBytes { places in
                 skb_glyphs(context, font, glyphs.baseAddress, places.baseAddress?.assumingMemoryBound(to: Double.self),
-                           Int32(glyphs.count), Float(rect.x), Float(y), r, g, b, a * Float(alpha))
+                           Int32(glyphs.count), Float(originX), Float(y), r, g, b, a * Float(alpha))
             }
         }
     }

@@ -21,9 +21,7 @@ import Foundation
 
     func spaceChanged(to space: Int32) {}
 
-    func textExtent(of text: RenderText, in rect: RenderRect) -> RenderRect {
-        WindowsTextLayout.extent(of: text, in: rect)
-    }
+    var textExtentProvider: RenderTextExtent { WindowsTextLayout.extent(of:in:) }
 
     func drawText(_ text: RenderText, in rect: RenderRect, core: SkiaRendererCore) -> Bool {
         // Phase 2 will connect DirectWrite / AtomicCoreText glyphs directly.

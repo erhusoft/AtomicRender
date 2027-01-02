@@ -1376,6 +1376,10 @@ import ImageIO
         let width: Int
         let height: Int
 
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            lhs.width == rhs.width && lhs.height == rhs.height && lhs.resolvedColor == rhs.resolvedColor && lhs.text == rhs.text
+        }
+
         func hash(into hasher: inout Hasher) {
             hasher.combine(text.string)
             hasher.combine(text.fontSize)
@@ -1394,12 +1398,26 @@ import ImageIO
         let lines: RenderTextLayout.Lines
         /// The pictures of the lines under the letters of each line, for the pixels they fall on; nil when it has none.
         var underlines: [UnderlineKey: CGImage?] = [:]
+        /// Cached strips keyed by `Int((scale * 100).rounded())`.
+        var stripsByScale: [Int: [RenderTextLayout.Strip]] = [:]
         let layout: RenderTextLayout
         /// Where the text is drawn, from its corner.
         let ink: CGRect
         let color: CGColor
         /// Its letters as runs of glyphs, for what draws them itself.
         lazy var glyphRuns = layout.glyphRuns(of: lines, color: color)
+        lazy var gradientFills = layout.gradientFills(of: lines)
+        lazy var inlinePictures = layout.inlinePictures(of: lines)
+        lazy var underlinePasses: [[Int]] = lines.map { layout.underlineGradients(in: $0.line) }
+        lazy var lineWidths: [Double] = lines.map { CTLineGetTypographicBounds($0.line, nil, nil, nil) }
+
+        func strips(for scale: Double) -> [RenderTextLayout.Strip] {
+            let key = Int((scale * 100).rounded())
+            if let kept = stripsByScale[key] { return kept }
+            let made = layout.strips(of: lines, color: color, scale: scale)
+            stripsByScale[key] = made
+            return made
+        }
 
         init(_ layout: RenderTextLayout, width: Double, color: CGColor) {
             self.layout = layout
@@ -1502,9 +1520,9 @@ import ImageIO
         guard let laid = found.glyphRuns else { return nil }
         let hasRuns = !text.runs.isEmpty
         let hasGradients = text.gradient != nil || (hasRuns && text.runs.contains(where: { $0.gradient != nil }))
-        let gradients = hasGradients ? found.layout.gradientFills(of: found.lines) : []
+        let gradients = hasGradients ? found.gradientFills : []
         let hasInlines = hasRuns && text.runs.contains(where: { $0.image != nil })
-        let inlinePictures = hasInlines ? found.layout.inlinePictures(of: found.lines) : []
+        let inlinePictures = hasInlines ? found.inlinePictures : []
         let hasUnderlines = text.isUnderlined || (hasRuns && text.runs.contains(where: { $0.isUnderlined == true }))
         let hasDecorations = hasUnderlines || text.isStrikethrough
             || (hasRuns && text.runs.contains(where: { $0.background != nil || $0.isStrikethrough == true }))
@@ -1512,15 +1530,16 @@ import ImageIO
             return (laid.runs, laid.cut, gradients, inlinePictures, [], [])
         }
         let scale = max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d))
-        let strips = found.layout.strips(of: found.lines, color: found.color, scale: scale)
+        let strips = found.strips(for: scale)
         guard hasUnderlines else {
             return (laid.runs, laid.cut, gradients, inlinePictures, strips, [])
         }
         guard scale > 0 else { return nil }
         let isAxisAligned = matrix.b == 0 && matrix.c == 0 && matrix.a > 0 && matrix.d > 0
+        let allPasses = found.underlinePasses
         var underlines: [(line: Int, gradient: Int, image: CGImage, place: RenderRect)] = []
         for (number, shown) in found.lines.enumerated() {
-            let passes = found.layout.underlineGradients(in: shown.line)
+            let passes = allPasses[number]
             guard !passes.isEmpty else { continue }
             let phase: (x: Double, y: Double)
             let left: Double, top: Double
@@ -1534,16 +1553,17 @@ import ImageIO
                 left = rect.x + shown.origin.x - 2 / scale
                 top = rect.y + shown.origin.y - 2 / scale
             }
+            let scaleKey = Int((scale * 100).rounded())
+            let pxKey = Int((phase.x * 16).rounded()), pyKey = Int((phase.y * 16).rounded())
             for gradient in passes {
-                let key = CachedTextLayout.UnderlineKey(line: number, gradient: gradient, scale: Int((scale * 100).rounded()),
-                                                        x: Int((phase.x * 16).rounded()), y: Int((phase.y * 16).rounded()))
+                let key = CachedTextLayout.UnderlineKey(line: number, gradient: gradient, scale: scaleKey, x: pxKey, y: pyKey)
                 let image: CGImage
                 if let kept = found.underlines[key] {
                     guard let kept else { continue }
                     image = kept
                 } else {
                     guard let alone = found.layout.underlines(of: found.lines, line: number, color: found.color, gradient: gradient),
-                          let picture = Self.picture(of: alone, width: CTLineGetTypographicBounds(shown.line, nil, nil, nil),
+                          let picture = Self.picture(of: alone, width: found.lineWidths[number],
                                                      below: shown.bottom - shown.origin.y, scale: scale,
                                                      phase: (Double(key.x) / 16, Double(key.y) / 16)) else { return nil }
                     found.underlines[key] = picture
