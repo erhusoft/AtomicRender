@@ -115,6 +115,17 @@ import QuartzCore
     private var apart: [Apart] = []
     /// How many runs of commands CoreGraphics draws for it, kept.
     var drawnApart: Int { apart.count }
+    /// Counts of `drawApart` invocations by command kind and reason.
+    private(set) var apartBreakdown: [String: Int] = [:]
+    private var lastApartReason: String?
+    /// Process-wide breakdown recorded when `ATOMIC_SKIA_APART=1` is set.
+    private static let tracksApart = ProcessInfo.processInfo.environment["ATOMIC_SKIA_APART"] == "1"
+    private static var recordedApart: [String: Int] = [:]
+    /// Returns and resets the process-wide `drawApart` breakdown recorded when `ATOMIC_SKIA_APART=1`.
+    public static func apartReport() -> [(reason: String, count: Int)] {
+        recordedApart.sorted { $0.value != $1.value ? $0.value > $1.value : $0.key < $1.key }
+            .map { (reason: $0.key, count: $0.value) }
+    }
     /// What lays out text as CoreGraphics does, and decodes pictures.
     private lazy var typesetter = drawingApart()
     /// The fonts of Skia for the fonts of the runs, which are kept so that they are the same.
@@ -349,22 +360,24 @@ import QuartzCore
                     continue
                 }
                 nextCache = PendingCache(bucket: bucket, commands: Array(slice), matrix: matrix)
+                lastApartReason = nil
                 let drawn = run(command)
                 nextCache = nil
                 if drawn {
                     index += 1
                     continue
                 }
-                drawApart(slice, size: size)
+                drawApart(slice, size: size, reason: lastApartReason ?? Self.apartReason(of: command))
                 index = end
                 continue
             }
+            lastApartReason = nil
             if Self.isDrawn(command), run(command) {
                 index += 1
                 continue
             }
             let end = Self.end(of: commands, from: index)
-            drawApart(commands[index..<end], size: size)
+            drawApart(commands[index..<end], size: size, reason: lastApartReason ?? Self.apartReason(of: command))
             index = end
         }
     }
@@ -589,14 +602,23 @@ import QuartzCore
             build(path)
             stroke(style, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
         case let .text(text, rect):
-            guard let laid = typesetter.glyphRuns(of: text, in: rect) else { return false }
+            guard let laid = typesetter.glyphRuns(of: text, in: rect) else {
+                lastApartReason = "text(glyphRuns nil)"
+                return false
+            }
             let gradients = typesetter.gradientFills(of: text, in: rect)
-            guard gradients.allSatisfy({ Self.isDrawn($0.paint) }) else { return false }
+            guard gradients.allSatisfy({ Self.isDrawn($0.paint) }) else {
+                lastApartReason = "text(unsupported gradient)"
+                return false
+            }
             let inlinePictures = typesetter.inlinePictures(of: text, in: rect)
             guard inlinePictures.allSatisfy({
                 let place = RenderRect(x: rect.x + $0.rect.x, y: rect.y + $0.rect.y, width: $0.rect.width, height: $0.rect.height)
                 return picture(of: $0.image, in: place) != nil
-            }) else { return false }
+            }) else {
+                lastApartReason = "text(unresolved inline image)"
+                return false
+            }
             if let cut = laid.cut {
                 skb_save(context)
                 skb_path_reset(context)
@@ -609,6 +631,7 @@ import QuartzCore
             }
             guard let (strips, underlines) = typesetter.decorations(of: text, in: rect, matrix: matrix) else {
                 if laid.cut != nil { skb_restore(context) }
+                lastApartReason = "text(decorations nil)"
                 return false
             }
             // Line by line: backgrounds, plain letters, plain/own-colored underlines, inline images, and plain/own-colored strikethroughs.
@@ -671,7 +694,10 @@ import QuartzCore
             }
             if laid.cut != nil { skb_restore(context) }
         case let .image(image, rect):
-            guard let (picture, place, width, height, isExact, isInDevice) = picture(of: image, in: rect) else { return false }
+            guard let (picture, place, width, height, isExact, isInDevice) = picture(of: image, in: rect) else {
+                lastApartReason = Self.imageApartReason(of: image)
+                return false
+            }
             if isInDevice {
                 // Drawn already for the pixels of the target it falls on, turned as it is.
                 skb_image_draw(context, picture, Float(place.x), Float(place.y), Float(place.width), Float(place.height), Float(a))
@@ -1039,7 +1065,50 @@ import QuartzCore
 
     // MARK: What CoreGraphics draws apart
 
-    private func drawApart(_ commands: ArraySlice<RenderCommand>, size: CGSize) {
+    private static func imageApartReason(of image: RenderImage) -> String {
+        switch image.source {
+        case .systemSymbol: return "image(systemSymbol unresolved)"
+        case .named: return "image(named unresolved)"
+        case .encoded: return "image(encoded unresolved)"
+        case .file: return "image(file unresolved)"
+        case .bitmap: return "image(bitmap unresolved)"
+        }
+    }
+
+    private static func apartReason(of command: RenderCommand) -> String {
+        switch command {
+        case let .fill(_, paint, _):
+            if case .shader = paint { return "fill(shader)" }
+            return "fill(invalid gradient)"
+        case let .stroke(_, paint, _):
+            if case .shader = paint { return "stroke(shader)" }
+            return "stroke(invalid gradient)"
+        case let .control(control, _):
+            return "control(\(control.kind))"
+        case let .beginFilter(filter, _):
+            switch filter {
+            case .color: return "filter(color shader)"
+            case .distortion: return "filter(distortion shader)"
+            case .layer: return "filter(layer shader)"
+            case .alphaThreshold: return "filter(alphaThreshold offscreen)"
+            case .shadow: return "filter(shadow)"
+            }
+        case let .blend(mode): return "blend(\(mode))"
+        case let .beginBlend(mode): return "beginBlend(\(mode))"
+        case .beginBlur: return "beginBlur(offscreen)"
+        case .beginColorMatrix: return "beginColorMatrix(offscreen)"
+        case .beginMask: return "beginMask(offscreen)"
+        case .clipToMask: return "clipToMask(offscreen)"
+        case .beginProjection: return "beginProjection(offscreen)"
+        case .text: return "text(other)"
+        case let .image(img, _): return imageApartReason(of: img)
+        default: return "other(\(command))"
+        }
+    }
+
+    private func drawApart(_ commands: ArraySlice<RenderCommand>, size: CGSize, reason: String) {
+        apartBreakdown[reason, default: 0] += 1
+        if Self.tracksApart { Self.recordedApart[reason, default: 0] += 1 }
         let a = Float(alpha.last ?? 1)
         if let index = apart.firstIndex(where: { $0.commands.count == commands.count && $0.matrix == matrix && $0.commands == commands }) {
             apart[index].frame = frame

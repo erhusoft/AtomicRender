@@ -76,7 +76,8 @@ struct SkiaLayerRendererTests {
         let apart = difference(native, skia)
         let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
         _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: 100, height: 64), scale: 2)
-        #expect(renderer.drawnApart == 1 && apart.mean < 1 && apart.far == 0, "\(apart)")
+        #expect(renderer.drawnApart == 1 && renderer.apartBreakdown["filter(color shader)"] == 1 && apart.mean < 1 && apart.far == 0,
+                "\(apart), breakdown: \(renderer.apartBreakdown)")
     }
 
     private let stops: [RenderGradientStop] = [
