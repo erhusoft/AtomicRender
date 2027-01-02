@@ -1317,6 +1317,13 @@ import ImageIO
         return layout(for: text, in: rect).glyphRuns
     }
 
+    /// The inline images of `text` laid out in `rect`, from the corner of `rect`.
+    func inlinePictures(of text: RenderText, in rect: RenderRect) -> [RenderTextLayout.InlinePicture] {
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty, text.runs.contains(where: { $0.image != nil }) else { return [] }
+        let found = layout(for: text, in: rect)
+        return found.layout.inlinePictures(of: found.lines)
+    }
+
     /// The gradients over the letters of `text` laid out in `rect`, from the corner of `rect`.
     func gradientFills(of text: RenderText, in rect: RenderRect) -> [(index: Int, paint: RenderPaint, area: CGRect)] {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty, text.gradient != nil || text.runs.contains(where: { $0.gradient != nil })

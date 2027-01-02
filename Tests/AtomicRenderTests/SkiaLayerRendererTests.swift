@@ -322,6 +322,43 @@ struct SkiaLayerRendererTests {
     }
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func textWithInlineImagesMatchesCoreGraphics() throws {
+        let native = try picture()
+        let stops: [RenderGradientStop] = [.init(color: .init(red: 0.9, green: 0.1, blue: 0.2), location: 0),
+                                           .init(color: .init(red: 0.1, green: 0.3, blue: 0.95), location: 1)]
+        let linear = RenderTextGradient(.linearGradient(stops: stops, start: RenderPoint(x: 0, y: 0), end: RenderPoint(x: 1, y: 0)))
+        var withSymbol = RenderText("Star \u{FFFC} here", fontSize: 16)
+        var symRun = RenderTextRun(location: 5, length: 1)
+        symRun.image = RenderTextRun.Image(source: .systemSymbol("star.fill", pointSize: 16, tint: nil))
+        symRun.color = .init(red: 0.9, green: 0.5, blue: 0.1)
+        withSymbol.runs = [symRun]
+
+        var withBitmap = RenderText("Pic \u{FFFC} end", fontSize: 16)
+        var bmpRun = RenderTextRun(location: 4, length: 1)
+        bmpRun.image = RenderTextRun.Image(source: .bitmap(.init(native: native)), width: 20, height: 15)
+        withBitmap.runs = [bmpRun]
+
+        var withGradient = RenderText("Glow \u{FFFC} text", fontSize: 16)
+        withGradient.gradient = linear
+        withGradient.isUnderlined = true
+        var gradSym = RenderTextRun(location: 5, length: 1)
+        gradSym.image = RenderTextRun.Image(source: .systemSymbol("heart.fill", pointSize: 16, tint: nil))
+        withGradient.runs = [gradSym]
+
+        let cases: [(String, RenderText, Double, Double)] = [
+            ("symbol", withSymbol, 160, 32),
+            ("bitmap", withBitmap, 160, 32),
+            ("gradient symbol", withGradient, 180, 32),
+        ]
+        for (name, text, width, height) in cases {
+            for (scale, mean) in [(1.0, 4.5), (2.0, 3.5)] {
+                let apart = try decoratedPixels(text, width: width, height: height, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < mean && apart.far < 0.04, "\(name) at \(scale)×: \(apart)")
+            }
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
     func dottedAndDashedLinesUnderLettersAreDrawnAsCoreTextDrawsThem() throws {
         var dotted = RenderText("Dotted under gjpqy", fontSize: 14)
         dotted.isUnderlined = true

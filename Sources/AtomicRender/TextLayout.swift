@@ -28,6 +28,8 @@ struct RenderTextLayout {
         /// What is drawn; a symbol is drawn from its outline instead.
         let image: NSImage?
         let symbol: RenderImage?
+        /// The `RenderImage` for Skia to draw directly.
+        let renderImage: RenderImage
         let size: CGSize
         let drop: CGFloat
         /// Whether it takes the color of the text.
@@ -44,6 +46,7 @@ struct RenderTextLayout {
                                               width: metrics.ink.width / metrics.size.width, height: metrics.ink.height / metrics.size.height)
                 symbol.isDark = given.isDark
                 self.symbol = symbol
+                self.renderImage = symbol
                 image = nil
                 size = metrics.size
                 drop = metrics.size.height - metrics.baseline
@@ -63,6 +66,7 @@ struct RenderTextLayout {
             guard let found else { return nil }
             image = found
             symbol = nil
+            renderImage = RenderImage(source: given.source)
             size = CGSize(width: given.width ?? found.size.width, height: given.height ?? found.size.height)
             drop = 0
             isTinted = false
@@ -397,13 +401,28 @@ struct RenderTextLayout {
         gradients.indices.compactMap { index in
             var bounds = CGRect.null
             for shown in lines {
+                let lineRange = CTLineGetStringRange(shown.line)
                 for run in CTLineGetGlyphRuns(shown.line) as! [CTRun] {
                     let look = Look(run)
                     guard look.gradient == index else { continue }
-                    // Where its letters paint, in whole points and one more around them, the y axis up.
-                    let ink = CTRunGetImageBounds(run, nil, CFRange(location: 0, length: 0))
-                    if !ink.isEmpty, !ink.isInfinite {
-                        bounds = bounds.union(ink.offsetBy(dx: shown.origin.x, dy: -shown.origin.y).integral.insetBy(dx: -1, dy: -1))
+                    // Where its letters or inline images paint, in whole points and one more around them, the y axis up.
+                    var ink = CGRect.null
+                    if !images.isEmpty {
+                        let range = CTRunGetStringRange(run), start = range.location + shown.start - lineRange.location
+                        for (location, image) in images where location >= start && location < start + range.length {
+                            var place = CGPoint.zero
+                            CTRunGetPositions(run, CFRange(location: 0, length: 1), &place)
+                            ink = ink.union(image.painted(x: shown.origin.x + place.x, baseline: -shown.origin.y))
+                        }
+                    }
+                    if ink.isNull {
+                        let glyphs = CTRunGetImageBounds(run, nil, CFRange(location: 0, length: 0))
+                        if !glyphs.isEmpty, !glyphs.isInfinite {
+                            ink = glyphs.offsetBy(dx: shown.origin.x, dy: -shown.origin.y)
+                        }
+                    }
+                    if !ink.isNull, !ink.isEmpty, !ink.isInfinite {
+                        bounds = bounds.union(ink.integral.insetBy(dx: -1, dy: -1))
                     }
                     guard look.isUnderlined || isStruck(at: CTRunGetStringRange(run).location) else { continue }
                     var place = CGPoint.zero
@@ -533,13 +552,36 @@ struct RenderTextLayout {
         return made
     }
 
-    /// The letters of `lines` as runs of glyphs, and the width the text is cut at; nil when the lines have images or
-    /// letters set slanted or turned.
+    /// An inline image placed in a line, from the top left corner of the text, y down.
+    struct InlinePicture {
+        let line: Int
+        let gradient: Int
+        let image: RenderImage
+        let rect: RenderRect
+    }
+
+    /// The inline images of `lines`, in line order, with their rectangles from the top left corner of the text, y down.
+    func inlinePictures(of lines: Lines) -> [InlinePicture] {
+        guard !images.isEmpty else { return [] }
+        var result: [InlinePicture] = []
+        for (number, shown) in lines.enumerated() {
+            let lineRange = CTLineGetStringRange(shown.line), shift = shown.start - lineRange.location
+            for (location, inline) in images where location >= shown.start && location < shown.start + lineRange.length {
+                let x = shown.origin.x + CTLineGetOffsetForStringIndex(shown.line, location - shift, nil)
+                let rect = RenderRect(x: x, y: shown.origin.y - inline.size.height + inline.drop,
+                                      width: inline.size.width, height: inline.size.height)
+                result.append(InlinePicture(line: number, gradient: gradient(at: location), image: inline.renderImage, rect: rect))
+            }
+        }
+        return result
+    }
+
+    /// The letters of `lines` as runs of glyphs, and the width the text is cut at; nil when the lines have letters set
+    /// slanted or turned.
     /// Extended, so that the colors of wider gamuts are kept.
     private static let sRGB = CGColorSpace(name: CGColorSpace.extendedSRGB)!
 
     func glyphRuns(of lines: Lines, color: CGColor) -> (runs: [GlyphRun], cut: Double?)? {
-        guard images.isEmpty else { return nil }
         var runs: [GlyphRun] = []
         for (number, shown) in lines.enumerated() {
             for run in CTLineGetGlyphRuns(shown.line) as! [CTRun] {

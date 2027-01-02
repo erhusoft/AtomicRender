@@ -542,6 +542,11 @@ import QuartzCore
             guard let laid = typesetter.glyphRuns(of: text, in: rect) else { return false }
             let gradients = typesetter.gradientFills(of: text, in: rect)
             guard gradients.allSatisfy({ Self.isDrawn($0.paint) }) else { return false }
+            let inlinePictures = typesetter.inlinePictures(of: text, in: rect)
+            guard inlinePictures.allSatisfy({
+                let place = RenderRect(x: rect.x + $0.rect.x, y: rect.y + $0.rect.y, width: $0.rect.width, height: $0.rect.height)
+                return picture(of: $0.image, in: place) != nil
+            }) else { return false }
             if let cut = laid.cut {
                 skb_save(context)
                 skb_path_reset(context)
@@ -556,12 +561,14 @@ import QuartzCore
                 if laid.cut != nil { skb_restore(context) }
                 return false
             }
-            // Line by line: backgrounds, plain letters, plain/own-colored underlines, and plain/own-colored strikethroughs.
+            // Line by line: backgrounds, plain letters, plain/own-colored underlines, inline images, and plain/own-colored strikethroughs.
             var runs = laid.runs.filter { $0.gradient < 0 }[...]
             var under = strips.filter(\.isUnder)[...]
             var over = strips.filter { !$0.isUnder && $0.gradient < 0 }[...]
             var pictures = underlines.filter { $0.gradient < 0 }[...]
-            let last = max(runs.last?.line ?? -1, under.last?.line ?? -1, over.last?.line ?? -1, pictures.last?.line ?? -1)
+            var inlines = inlinePictures.filter { $0.gradient < 0 }[...]
+            let last = max(runs.last?.line ?? -1, under.last?.line ?? -1, over.last?.line ?? -1,
+                           pictures.last?.line ?? -1, inlines.last?.line ?? -1)
             if last >= 0 {
                 for line in 0...last {
                     while let strip = under.first, strip.line == line { fill(strip, at: rect, alpha: a); under.removeFirst() }
@@ -575,10 +582,16 @@ import QuartzCore
                         }
                         pictures.removeFirst()
                     }
+                    while let item = inlines.first, item.line == line {
+                        let place = RenderRect(x: rect.x + item.rect.x, y: rect.y + item.rect.y,
+                                               width: item.rect.width, height: item.rect.height)
+                        _ = run(.image(item.image, in: place))
+                        inlines.removeFirst()
+                    }
                     while let strip = over.first, strip.line == line { fill(strip, at: rect, alpha: a); over.removeFirst() }
                 }
             }
-            // The letters (and gradient-colored underlines/strikethroughs) in black, and the gradient only where they are.
+            // The letters (and gradient-colored underlines/images/strikethroughs) in black, and the gradient only where they are.
             for fill in gradients {
                 let area = fill.area.offsetBy(dx: rect.x, dy: rect.y)
                 _ = run(.beginLayer(opacity: a, shadow: nil,
@@ -590,6 +603,11 @@ import QuartzCore
                         skb_image_draw_part(context, texture, 0, 0, 0, 0, Float(place.x), Float(place.y), Float(place.width),
                                             Float(place.height), 1, 0, 1, 0, 0, 0, -1, 0, 0)
                     }
+                }
+                for item in inlinePictures where item.gradient == fill.index {
+                    let place = RenderRect(x: rect.x + item.rect.x, y: rect.y + item.rect.y,
+                                           width: item.rect.width, height: item.rect.height)
+                    _ = run(.image(item.image, in: place))
                 }
                 for strip in strips where !strip.isUnder && strip.gradient == fill.index { self.fill(strip, at: rect, alpha: 1) }
                 _ = run(.save)
