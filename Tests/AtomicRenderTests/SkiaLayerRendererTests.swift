@@ -399,6 +399,86 @@ struct SkiaLayerRendererTests {
     }
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func scrollingBlitsAlreadyPaintedPixelsAndMatchesFullRedraw() throws {
+        let viewport = RenderRect(x: 10, y: 10, width: 180, height: 140)
+        func scrollList(offsetY: Double, withGradientBackdrop: Bool = false) -> RenderDisplayList {
+            var cmds: [RenderCommand] = []
+            if withGradientBackdrop {
+                cmds.append(.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)),
+                                  paint: .linearGradient(stops: stops, start: .init(x: 0, y: 0), end: .init(x: 0, y: 160))))
+            } else {
+                cmds.append(.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)), paint: .color(.white)))
+            }
+            cmds.append(.save)
+            cmds.append(.clip(.rect(viewport)))
+            for row in 0..<20 {
+                let y = viewport.y + Double(row) * 24 - offsetY
+                let color = RenderColor(red: Double(row % 5) * 0.18 + 0.1, green: 0.35, blue: 0.8 - Double(row % 4) * 0.15)
+                cmds.append(.fill(.roundedRect(.init(x: viewport.x + 6, y: y + 2, width: 156, height: 20), radius: 4),
+                                  paint: .color(color)))
+                cmds.append(.text(.init("Row \(row)", fontSize: 12, color: .white),
+                                  in: .init(x: viewport.x + 12, y: y + 4, width: 120, height: 16)))
+            }
+            cmds.append(.restore)
+            // Moving scrollbar thumb over the right edge of the viewport.
+            let thumbY = viewport.y + 4 + offsetY * 0.25
+            cmds.append(.fill(.roundedRect(.init(x: viewport.x + viewport.width - 8, y: thumbY, width: 6, height: 32), radius: 3),
+                              paint: .color(.init(red: 0.3, green: 0.3, blue: 0.3, alpha: 0.6))))
+            return RenderDisplayList(commands: cmds)
+        }
+
+        for scale in [1.0, 2.0] {
+            let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+            let frame = CGRect(x: 0, y: 0, width: 200, height: 160)
+            let origin = RenderPoint(x: 0, y: 0)
+            _ = try #require(renderer.renderAndRead(scrollList(offsetY: 0), origin: origin, frame: frame, scale: scale))
+
+            // Scroll down 20 pt, then scroll back up 12 pt.
+            for (nextOffset, expectedDy) in [(20.0, -20.0), (8.0, 12.0)] {
+                let next = scrollList(offsetY: nextOffset)
+                let read = try #require(renderer.renderAndRead(next, origin: origin, frame: frame, scale: scale))
+                var skia = read.pixels
+                for idx in stride(from: 0, to: skia.count, by: 4) { skia.swapAt(idx, idx + 2) }
+                let (native, fresh) = try pixels(next, width: 200, height: 160, scale: scale)
+                let vsNative = difference(native, skia)
+                let vsFresh = difference(fresh, skia)
+                #expect(renderer.scrolledLastFrame?.dy == expectedDy, "expected scroll blit dy=\(expectedDy) at \(scale)×")
+                #expect(renderer.drawnAgain != nil && vsNative.mean < 2 && vsNative.far < 0.01 && vsFresh.mean < 0.5 && vsFresh.far == 0,
+                        "scroll offset=\(nextOffset) at \(scale)×: vsNative=\(vsNative), vsFresh=\(vsFresh)")
+            }
+
+            // Origin shift with identical list.
+            let staticList = scrollList(offsetY: 0)
+            let originRenderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+            _ = try #require(originRenderer.renderAndRead(staticList, origin: .init(x: 0, y: 0), frame: frame, scale: scale))
+            let moved = try #require(originRenderer.renderAndRead(staticList, origin: .init(x: 0, y: 16), frame: frame, scale: scale))
+            var movedSkia = moved.pixels
+            for idx in stride(from: 0, to: movedSkia.count, by: 4) { movedSkia.swapAt(idx, idx + 2) }
+            let freshOriginRenderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+            let freshRead = try #require(freshOriginRenderer.renderAndRead(staticList, origin: .init(x: 0, y: 16), frame: frame, scale: scale))
+            var freshOrigin = freshRead.pixels
+            for idx in stride(from: 0, to: freshOrigin.count, by: 4) { freshOrigin.swapAt(idx, idx + 2) }
+            let originDiff = difference(freshOrigin, movedSkia)
+            #expect(originRenderer.scrolledLastFrame?.dy == -16 && originDiff.mean < 0.5 && originDiff.far == 0,
+                    "origin shift at \(scale)×: \(originDiff)")
+        }
+
+        // Gradient backdrop behind a transparent scroll view must NOT blit the gradient.
+        let gradRenderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        let frame = CGRect(x: 0, y: 0, width: 200, height: 160)
+        _ = try #require(gradRenderer.renderAndRead(scrollList(offsetY: 0, withGradientBackdrop: true),
+                                                    origin: .init(x: 0, y: 0), frame: frame, scale: 2))
+        let nextGrad = scrollList(offsetY: 20, withGradientBackdrop: true)
+        let readGrad = try #require(gradRenderer.renderAndRead(nextGrad, origin: .init(x: 0, y: 0), frame: frame, scale: 2))
+        var gradSkia = readGrad.pixels
+        for idx in stride(from: 0, to: gradSkia.count, by: 4) { gradSkia.swapAt(idx, idx + 2) }
+        let (gradNative, _) = try pixels(nextGrad, width: 200, height: 160, scale: 2)
+        let gradDiff = difference(gradNative, gradSkia)
+        #expect(gradRenderer.scrolledLastFrame == nil && gradDiff.mean < 2 && gradDiff.far < 0.01,
+                "gradient backdrop scroll: \(gradDiff)")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
     func cachedEffectsAreReusedAcrossIntegerPixelShifts() throws {
         let area = RenderRect(x: 10, y: 5, width: 80, height: 50)
         let gray = RenderColorMatrix(r: [0.3, 0.59, 0.11, 0, 0], g: [0.3, 0.59, 0.11, 0, 0], b: [0.3, 0.59, 0.11, 0, 0], a: [0, 0, 0, 1, 0])

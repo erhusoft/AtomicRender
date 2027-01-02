@@ -49,6 +49,11 @@ extension RenderDisplayList {
 
     /// What of the list draws in `rect`, along with what applies to it.
     public func part(in rect: RenderRect, extent: @escaping RenderTextExtent = RenderText.extent(of:in:)) -> RenderDisplayList {
+        part(in: [rect], extent: extent)
+    }
+
+    /// What of the list draws in any of `rects`, along with what applies to it.
+    func part(in rects: [RenderRect], extent: @escaping RenderTextExtent = RenderText.extent(of:in:)) -> RenderDisplayList {
         var place = RenderPlace(extent: extent)
         var kept: [RenderCommand] = []
         var open: [(start: Int, isKept: Bool)] = []
@@ -66,7 +71,7 @@ extension RenderDisplayList {
                 }
             } else if command.changesState {
                 kept.append(command)
-            } else if let area = place.area(of: command), area.meets(rect) {
+            } else if let area = place.area(of: command), rects.contains(where: { area.meets($0) }) {
                 kept.append(command)
                 if !open.isEmpty { open[open.count - 1].isKept = true }
             }
@@ -813,5 +818,429 @@ extension RenderDisplayList {
             i += 1
         }
         return nil
+    }
+}
+
+/// A clipped scroll region whose already-painted pixels can be blitted by `(dx, dy)` before repainting only `dirty`.
+struct RenderScrollUpdate {
+    let viewport: RenderRect
+    let dx: Double
+    let dy: Double
+    let dirty: [RenderRect]
+}
+
+extension RenderDisplayList {
+    /// Detects a clipped viewport whose content scrolled by an integer number of device pixels from `old` to `self`,
+    /// returning the viewport to blit and the dirty strips/overlays to repaint.
+    func scrollUpdate(from old: RenderDisplayList, in bounds: RenderRect, pixelScale: Double,
+                      extent: @escaping RenderTextExtent, isWhole: (RenderCommand) -> Bool) -> RenderScrollUpdate? {
+        guard pixelScale > 0 else { return nil }
+        let oldCmds = old.commands, newCmds = commands
+        let minCount = min(oldCmds.count, newCmds.count)
+        var firstDiff = 0
+        while firstDiff < minCount && oldCmds[firstDiff] == newCmds[firstDiff] { firstDiff += 1 }
+        guard firstDiff < max(oldCmds.count, newCmds.count) else { return nil }
+
+        func axisAlignedRect(of path: RenderPath) -> RenderRect? {
+            if path.primitive != nil { return nil }
+            guard path.elements.count == 5,
+                  case let .move(p0) = path.elements[0],
+                  case let .line(p1) = path.elements[1],
+                  case let .line(p2) = path.elements[2],
+                  case let .line(p3) = path.elements[3],
+                  case .close = path.elements[4] else { return nil }
+            let xs = [p0.x, p1.x, p2.x, p3.x], ys = [p0.y, p1.y, p2.y, p3.y]
+            let minX = xs.min()!, maxX = xs.max()!, minY = ys.min()!, maxY = ys.max()!
+            for p in [p0, p1, p2, p3] {
+                if (abs(p.x - minX) >= 1e-6 && abs(p.x - maxX) >= 1e-6) ||
+                   (abs(p.y - minY) >= 1e-6 && abs(p.y - maxY) >= 1e-6) { return nil }
+            }
+            return RenderRect(x: minX, y: minY, width: maxX - minX, height: maxY - minY)
+        }
+
+        // Find the innermost enclosing `.save` + `.clip(.rect(viewport))` before `firstDiff` with pure translation state.
+        struct Candidate {
+            let saveIndex: Int
+            let viewport: RenderRect
+            let transform: RenderTransform
+        }
+        var stack: [(transform: RenderTransform, nonSeparable: Bool, candidate: Candidate?)] = []
+        var transform = RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: 0, ty: 0)
+        var nonSeparableDepth = 0
+        var i = 0
+        while i < firstDiff {
+            switch newCmds[i] {
+            case .save:
+                var cand: Candidate?
+                if nonSeparableDepth == 0, transform.a == 1, transform.b == 0, transform.c == 0, transform.d == 1,
+                   i + 1 < firstDiff {
+                    switch newCmds[i + 1] {
+                    case let .clip(path, .nonZero), let .clipAliased(path, .nonZero):
+                        if let rect = axisAlignedRect(of: path) {
+                            cand = Candidate(saveIndex: i, viewport: rect.applying(transform), transform: transform)
+                        }
+                    default: break
+                    }
+                }
+                stack.append((transform, false, cand))
+            case .restore:
+                if let popped = stack.popLast() {
+                    transform = popped.transform
+                    if popped.nonSeparable { nonSeparableDepth -= 1 }
+                }
+            case let .transform(t):
+                transform = t.concatenating(transform)
+            case .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix, .beginFilter:
+                nonSeparableDepth += 1
+            case .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter:
+                if nonSeparableDepth > 0 { nonSeparableDepth -= 1 }
+            case .opacity, .blend, .clipToMask:
+                if !stack.isEmpty, !stack[stack.count - 1].nonSeparable {
+                    stack[stack.count - 1].nonSeparable = true
+                    nonSeparableDepth += 1
+                }
+            default: break
+            }
+            i += 1
+        }
+        guard let cand = stack.reversed().compactMap(\.candidate).first else { return nil }
+        let rawClip = cand.viewport.intersection(bounds)
+        guard rawClip.width > 0, rawClip.height > 0 else { return nil }
+        // Shrink to interior whole device pixels so antialiased clip edges are never blitted.
+        let vx0 = (rawClip.x * pixelScale).rounded(.up) / pixelScale
+        let vy0 = (rawClip.y * pixelScale).rounded(.up) / pixelScale
+        let vx1 = (rawClip.right * pixelScale).rounded(.down) / pixelScale
+        let vy1 = (rawClip.bottom * pixelScale).rounded(.down) / pixelScale
+        guard vx1 - vx0 > 2, vy1 - vy0 > 2 else { return nil }
+        let viewport = RenderRect(x: vx0, y: vy0, width: vx1 - vx0, height: vy1 - vy0)
+
+        func matchingRestore(in cmds: [RenderCommand], from start: Int) -> Int? {
+            var depth = 0, idx = start
+            while idx < cmds.count {
+                if cmds[idx].opensScope { depth += 1 }
+                else if cmds[idx].closesScope {
+                    depth -= 1
+                    if depth == 0 { return idx }
+                }
+                idx += 1
+            }
+            return nil
+        }
+        guard let oldEnd = matchingRestore(in: oldCmds, from: cand.saveIndex),
+              let newEnd = matchingRestore(in: newCmds, from: cand.saveIndex) else { return nil }
+
+        // Prefix before the scroll clip must not paint a non-uniform backdrop inside `viewport`.
+        var prefixPlace = RenderPlace(extent: extent)
+        for idx in 0..<cand.saveIndex {
+            let cmd = newCmds[idx]
+            if let area = prefixPlace.area(of: cmd), area.meets(viewport) {
+                guard case let .fill(path, .color, .nonZero) = cmd,
+                      let fillRect = axisAlignedRect(of: path),
+                      fillRect.applying(RenderTransform()).contains(viewport) || area.contains(viewport)
+                else { return nil }
+            }
+            prefixPlace.pass(cmd)
+        }
+
+        let innerStart = cand.saveIndex + 2
+        guard innerStart < oldEnd, innerStart < newEnd else { return nil }
+        let oldInner = oldCmds[innerStart..<oldEnd]
+        let newInner = newCmds[innerStart..<newEnd]
+
+        var dx = 0.0, dy = 0.0
+        var isTransformScroll = false
+        if case let .transform(t1) = oldInner.first, case let .transform(t2) = newInner.first,
+           t1.a == t2.a, t1.b == t2.b, t1.c == t2.c, t1.d == t2.d,
+           t1.a == 1, t1.b == 0, t1.c == 0, t1.d == 1,
+           oldInner.dropFirst().elementsEqual(newInner.dropFirst()) {
+            dx = t2.tx - t1.tx
+            dy = t2.ty - t1.ty
+            isTransformScroll = true
+        } else {
+            // Coordinate-shifted scroll (e.g. AtomicCore ScrollView): find delta from a matching command near the middle.
+            func anchor(of cmd: RenderCommand) -> (kind: Int, rect: RenderRect)? {
+                switch cmd {
+                case let .text(_, r): return (1, r)
+                case let .image(_, r): return (2, r)
+                case let .fill(p, _, _): return axisAlignedRect(of: p).map { (3, $0) }
+                default: return nil
+                }
+            }
+            func sameContent(_ a: RenderCommand, _ b: RenderCommand) -> Bool {
+                switch (a, b) {
+                case let (.text(t1, r1), .text(t2, r2)): return t1 == t2 && abs(r1.width - r2.width) < 1e-4 && abs(r1.height - r2.height) < 1e-4
+                case let (.image(i1, r1), .image(i2, r2)): return i1 == i2 && abs(r1.width - r2.width) < 1e-4 && abs(r1.height - r2.height) < 1e-4
+                case let (.fill(_, p1, f1), .fill(_, p2, f2)): return f1 == f2 && p1 == p2
+                default: return false
+                }
+            }
+            let mid = oldInner.startIndex + oldInner.count / 2
+            var foundDelta: (Double, Double)?
+            // Try a few anchors near the middle of oldInner.
+            var checked = 0
+            for idx in stride(from: mid, to: oldInner.endIndex, by: 1) where checked < 12 {
+                guard let a1 = anchor(of: oldInner[idx]) else { continue }
+                checked += 1
+                for nIdx in newInner.indices where sameContent(oldInner[idx], newInner[nIdx]) {
+                    guard let a2 = anchor(of: newInner[nIdx]) else { continue }
+                    let cdx = a2.rect.x - a1.rect.x, cdy = a2.rect.y - a1.rect.y
+                    if cdx != 0 || cdy != 0 {
+                        foundDelta = (cdx, cdy)
+                        break
+                    }
+                }
+                if foundDelta != nil { break }
+            }
+            guard let (cdx, cdy) = foundDelta else { return nil }
+            dx = cdx; dy = cdy
+        }
+
+        // Must be a non-zero integer device pixel shift smaller than 60% of the viewport.
+        guard (dx != 0 || dy != 0),
+              abs(dx * pixelScale - (dx * pixelScale).rounded()) < 1e-3,
+              abs(dy * pixelScale - (dy * pixelScale).rounded()) < 1e-3,
+              abs(dx) < viewport.width * 0.6, abs(dy) < viewport.height * 0.6 else { return nil }
+
+        let overlap = RenderRect(
+            x: max(viewport.x, viewport.x + dx),
+            y: max(viewport.y, viewport.y + dy),
+            width: viewport.width - abs(dx),
+            height: viewport.height - abs(dy)
+        )
+        guard overlap.width > 0, overlap.height > 0 else { return nil }
+
+        if !isTransformScroll {
+            // Verify every command in oldInner/newInner matches shifted by (dx, dy), allowing leading/trailing
+            // lazy items outside `overlap` to be dropped/added.
+            if oldInner.count == newInner.count {
+                var o = oldInner.startIndex, n = newInner.startIndex
+                while o < oldInner.endIndex {
+                    guard oldInner[o].equalsShifted(newInner[n], dx: dx, dy: dy) else { return nil }
+                    o += 1; n += 1
+                }
+            } else {
+                // Collect top-level spans of oldInner and newInner and verify the overlapping middle matches shifted.
+                func topLevelSpans(_ slice: ArraySlice<RenderCommand>) -> [(range: Range<Int>, area: RenderRect?)] {
+                    var result: [(Range<Int>, RenderRect?)] = []
+                    var place = RenderPlace(extent: extent)
+                    var idx = slice.startIndex
+                    while idx < slice.endIndex {
+                        let start = idx
+                        var area: RenderRect?
+                        if slice[idx].opensScope {
+                            var depth = 0
+                            while idx < slice.endIndex {
+                                let c = slice[idx]
+                                if c.opensScope { depth += 1 } else if c.closesScope { depth -= 1 }
+                                if let a = place.area(of: c) { area = area?.union(a) ?? a }
+                                place.pass(c)
+                                idx += 1
+                                if depth == 0 { break }
+                            }
+                        } else {
+                            let c = slice[idx]
+                            if let a = place.area(of: c) { area = a }
+                            place.pass(c)
+                            idx += 1
+                        }
+                        result.append((start..<idx, area))
+                    }
+                    return result
+                }
+                let oldSpans = topLevelSpans(oldInner)
+                let newSpans = topLevelSpans(newInner)
+                let oldInOverlap = oldSpans.filter { span in
+                    guard let a = span.area else { return true }
+                    return RenderRect(x: a.x + dx, y: a.y + dy, width: a.width, height: a.height).meets(overlap)
+                }
+                let newInOverlap = newSpans.filter { span in
+                    guard let a = span.area else { return true }
+                    return a.meets(overlap)
+                }
+                guard !oldInOverlap.isEmpty, oldInOverlap.count == newInOverlap.count else { return nil }
+                for (os, ns) in zip(oldInOverlap, newInOverlap) {
+                    guard os.range.count == ns.range.count else { return nil }
+                    for (oc, nc) in zip(oldCmds[os.range], newCmds[ns.range]) {
+                        guard oc.equalsShifted(nc, dx: dx, dy: dy) else { return nil }
+                    }
+                }
+            }
+        }
+
+        // Build dirty rects: newly exposed strip(s) + any suffix/overlay rects (old shifted + new).
+        let pad = 1.0 / pixelScale
+        var dirty: [RenderRect] = []
+        if dy < 0 {
+            dirty.append(RenderRect(x: viewport.x, y: max(viewport.y, viewport.bottom + dy - pad),
+                                    width: viewport.width, height: min(viewport.height, -dy + pad)))
+        } else if dy > 0 {
+            dirty.append(RenderRect(x: viewport.x, y: viewport.y,
+                                    width: viewport.width, height: min(viewport.height, dy + pad)))
+        }
+        if dx < 0 {
+            dirty.append(RenderRect(x: max(viewport.x, viewport.right + dx - pad), y: viewport.y,
+                                    width: min(viewport.width, -dx + pad), height: viewport.height))
+        } else if dx > 0 {
+            dirty.append(RenderRect(x: viewport.x, y: viewport.y,
+                                    width: min(viewport.width, dx + pad), height: viewport.height))
+        }
+
+        // Suffix after the scroll clip (e.g. scrollbars or overlays): repaint both their old (shifted) and new places.
+        var oldSuffixPlace = RenderPlace(extent: extent)
+        for idx in (oldEnd + 1)..<oldCmds.count {
+            let cmd = oldCmds[idx]
+            if let area = oldSuffixPlace.area(of: cmd) {
+                if area.meets(viewport) {
+                    let shifted = RenderRect(x: area.x + dx, y: area.y + dy, width: area.width, height: area.height).intersection(viewport)
+                    if shifted.width > 0, shifted.height > 0 {
+                        dirty.append(shifted.insetBy(-pad))
+                    }
+                    dirty.append(area.insetBy(-pad))
+                } else {
+                    dirty.append(area.insetBy(-pad))
+                }
+            }
+            oldSuffixPlace.pass(cmd)
+        }
+        var newSuffixPlace = RenderPlace(extent: extent)
+        for idx in (newEnd + 1)..<newCmds.count {
+            let cmd = newCmds[idx]
+            if let area = newSuffixPlace.area(of: cmd) {
+                dirty.append(area.insetBy(-pad))
+            }
+            newSuffixPlace.pass(cmd)
+        }
+
+        func onPixels(_ rect: RenderRect) -> RenderRect? {
+            let left = max(bounds.x, (rect.x * pixelScale).rounded(.down) / pixelScale)
+            let top = max(bounds.y, (rect.y * pixelScale).rounded(.down) / pixelScale)
+            let right = min(bounds.x + bounds.width, (rect.right * pixelScale).rounded(.up) / pixelScale)
+            let bottom = min(bounds.y + bounds.height, (rect.bottom * pixelScale).rounded(.up) / pixelScale)
+            guard right > left, bottom > top else { return nil }
+            return RenderRect(x: left, y: top, width: right - left, height: bottom - top)
+        }
+        var rects = dirty.compactMap(onPixels)
+        var whole = indivisible(extent: extent, isWhole: isWhole).compactMap(onPixels)
+        var isGrowing = true
+        while isGrowing {
+            isGrowing = false
+            whole.removeAll { group in
+                guard let index = rects.firstIndex(where: { $0.meets(group) }) else { return false }
+                rects[index] = rects[index].union(group)
+                isGrowing = true
+                return true
+            }
+        }
+        var region = RenderRegion()
+        for rect in rects { region.add(rect) }
+        region.joinNeighbors()
+        let share = region.rects.reduce(0) { $0 + $1.width * $1.height } / (viewport.width * viewport.height)
+        guard share < 0.75 else { return nil }
+        return RenderScrollUpdate(viewport: viewport, dx: dx, dy: dy, dirty: region.rects)
+    }
+}
+
+private extension RenderRect {
+    func equalsShifted(_ other: RenderRect, dx: Double, dy: Double) -> Bool {
+        abs((x + dx) - other.x) < 1e-4 && abs((y + dy) - other.y) < 1e-4
+            && abs(width - other.width) < 1e-4 && abs(height - other.height) < 1e-4
+    }
+}
+
+private extension RenderPoint {
+    func equalsShifted(_ other: RenderPoint, dx: Double, dy: Double) -> Bool {
+        abs((x + dx) - other.x) < 1e-4 && abs((y + dy) - other.y) < 1e-4
+    }
+}
+
+private extension RenderPath {
+    func equalsShifted(_ other: RenderPath, dx: Double, dy: Double) -> Bool {
+        if let p1 = primitive, let p2 = other.primitive {
+            switch (p1, p2) {
+            case let (.ellipse(r1), .ellipse(r2)): return r1.equalsShifted(r2, dx: dx, dy: dy)
+            case let (.line(a1, b1), .line(a2, b2)): return a1.equalsShifted(a2, dx: dx, dy: dy) && b1.equalsShifted(b2, dx: dx, dy: dy)
+            default: return false
+            }
+        }
+        guard primitive == nil, other.primitive == nil, elements.count == other.elements.count else { return false }
+        for (e1, e2) in zip(elements, other.elements) {
+            switch (e1, e2) {
+            case let (.move(a), .move(b)), let (.line(a), .line(b)):
+                guard a.equalsShifted(b, dx: dx, dy: dy) else { return false }
+            case let (.quad(c1, p1), .quad(c2, p2)):
+                guard c1.equalsShifted(c2, dx: dx, dy: dy), p1.equalsShifted(p2, dx: dx, dy: dy) else { return false }
+            case let (.cubic(a1, b1, p1), .cubic(a2, b2, p2)):
+                guard a1.equalsShifted(a2, dx: dx, dy: dy), b1.equalsShifted(b2, dx: dx, dy: dy), p1.equalsShifted(p2, dx: dx, dy: dy)
+                else { return false }
+            case (.close, .close):
+                break
+            default:
+                return false
+            }
+        }
+        return true
+    }
+}
+
+private extension RenderPaint {
+    func equalsShifted(_ other: RenderPaint, dx: Double, dy: Double) -> Bool {
+        switch (self, other) {
+        case let (.color(c1), .color(c2)):
+            return c1 == c2
+        case let (.linearGradient(s1, a1, b1), .linearGradient(s2, a2, b2)):
+            return s1 == s2 && a1.equalsShifted(a2, dx: dx, dy: dy) && b1.equalsShifted(b2, dx: dx, dy: dy)
+        case let (.radialGradient(s1, c1, r10, r11, h1), .radialGradient(s2, c2, r20, r21, h2)):
+            return s1 == s2 && c1.equalsShifted(c2, dx: dx, dy: dy) && r10 == r20 && r11 == r21 && h1 == h2
+        case let (.conicGradient(s1, c1, a1), .conicGradient(s2, c2, a2)):
+            return s1 == s2 && c1.equalsShifted(c2, dx: dx, dy: dy) && a1 == a2
+        default:
+            return false
+        }
+    }
+}
+
+private extension RenderCommand {
+    func equalsShifted(_ other: RenderCommand, dx: Double, dy: Double) -> Bool {
+        switch (self, other) {
+        case let (.fill(p1, k1, r1), .fill(p2, k2, r2)):
+            return r1 == r2 && p1.equalsShifted(p2, dx: dx, dy: dy) && k1.equalsShifted(k2, dx: dx, dy: dy)
+        case let (.stroke(p1, k1, s1), .stroke(p2, k2, s2)):
+            return s1 == s2 && p1.equalsShifted(p2, dx: dx, dy: dy) && k1.equalsShifted(k2, dx: dx, dy: dy)
+        case let (.text(t1, r1), .text(t2, r2)):
+            return t1 == t2 && r1.equalsShifted(r2, dx: dx, dy: dy)
+        case let (.image(i1, r1), .image(i2, r2)):
+            return i1 == i2 && r1.equalsShifted(r2, dx: dx, dy: dy)
+        case let (.clip(p1, r1), .clip(p2, r2)), let (.clipAliased(p1, r1), .clipAliased(p2, r2)):
+            return r1 == r2 && p1.equalsShifted(p2, dx: dx, dy: dy)
+        case let (.beginLayer(o1, s1, b1), .beginLayer(o2, s2, b2)):
+            guard o1 == o2, s1 == s2 else { return false }
+            switch (b1, b2) {
+            case (nil, nil): return true
+            case let (r1?, r2?): return r1.equalsShifted(r2, dx: dx, dy: dy)
+            default: return false
+            }
+        case let (.beginBlur(r1, b1), .beginBlur(r2, b2)):
+            return r1 == r2 && b1.equalsShifted(b2, dx: dx, dy: dy)
+        case let (.beginColorMatrix(m1, b1), .beginColorMatrix(m2, b2)):
+            return m1 == m2 && b1.equalsShifted(b2, dx: dx, dy: dy)
+        case let (.beginMask(m1, b1), .beginMask(m2, b2)), let (.clipToMask(m1, b1), .clipToMask(m2, b2)):
+            return m1 == m2 && b1.equalsShifted(b2, dx: dx, dy: dy)
+        case let (.beginProjection(p1, b1), .beginProjection(p2, b2)):
+            return p1 == p2 && b1.equalsShifted(b2, dx: dx, dy: dy)
+        case let (.beginFilter(f1, b1), .beginFilter(f2, b2)):
+            return f1 == f2 && b1.equalsShifted(b2, dx: dx, dy: dy)
+        case let (.transform(t1), .transform(t2)):
+            return t1 == t2 && t1.a == 1 && t1.b == 0 && t1.c == 0 && t1.d == 1
+        case (.save, .save), (.restore, .restore), (.endLayer, .endLayer), (.endBlur, .endBlur),
+             (.endColorMatrix, .endColorMatrix), (.endMask, .endMask), (.endProjection, .endProjection),
+             (.endFilter, .endFilter):
+            return true
+        case let (.opacity(a), .opacity(b)):
+            return a == b
+        case let (.blend(a), .blend(b)), let (.beginBlend(a), .beginBlend(b)):
+            return a == b
+        default:
+            return false
+        }
     }
 }

@@ -187,6 +187,8 @@ import QuartzCore
 
     /// The parts of the last frame that were drawn again, in the coordinates of the list; all of it when nil.
     private(set) var drawnAgain: [RenderRect]?
+    /// The scroll blit performed on the last frame, if any.
+    private(set) var scrolledLastFrame: (viewport: RenderRect, dx: Double, dy: Double)?
 
     private func show(_ list: RenderDisplayList, origin: RenderPoint, frame: CGRect, scale: CGFloat, wideColor: Bool,
                       reading: Bool) -> (pixels: [UInt8], width: Int)? {
@@ -215,10 +217,60 @@ import QuartzCore
         let bounds = RenderRect(x: origin.x, y: origin.y, width: frame.width, height: frame.height)
         let isAligned = [origin.x, origin.y, frame.width, frame.height].allSatisfy { ($0 * scale).rounded() == $0 * scale }
         var areas: [RenderRect]?
-        if let shown, isAligned, shown.origin == origin, shown.scale == scale {
-            let changes = typesetter.changes(in: list, from: shown.list, in: bounds, pixelScale: scale, isWhole: Self.isWhole)
-            if changes.isEmpty, !reading { return nil }
-            if changes != [bounds] { areas = changes }
+        scrolledLastFrame = nil
+        if let shown, isAligned, shown.scale == scale {
+            if shown.origin != origin, list == shown.list {
+                // Whole-viewport origin shift by integer device pixels: blit the overlap and repaint only the exposed strip(s).
+                let dx = shown.origin.x - origin.x, dy = shown.origin.y - origin.y
+                let pxDx = Int((dx * scale).rounded()), pxDy = Int((dy * scale).rounded())
+                if (pxDx != 0 || pxDy != 0),
+                   abs(dx * scale - Double(pxDx)) < 1e-3, abs(dy * scale - Double(pxDy)) < 1e-3,
+                   abs(dx) < bounds.width * 0.6, abs(dy) < bounds.height * 0.6 {
+                    let srcX = max(0, -pxDx), srcY = max(0, -pxDy)
+                    let srcW = Int(size.width) - abs(pxDx), srcH = Int(size.height) - abs(pxDy)
+                    if srcW > 0, srcH > 0, skb_back_scroll(context, back, Int32(srcX), Int32(srcY), Int32(srcW), Int32(srcH),
+                                                           Int32(pxDx), Int32(pxDy)) != 0 {
+                        let pad = 1.0 / scale
+                        var strips: [RenderRect] = []
+                        if dy < 0 {
+                            strips.append(RenderRect(x: bounds.x, y: max(bounds.y, bounds.y + bounds.height + dy - pad),
+                                                     width: bounds.width, height: min(bounds.height, -dy + pad)))
+                        } else if dy > 0 {
+                            strips.append(RenderRect(x: bounds.x, y: bounds.y,
+                                                     width: bounds.width, height: min(bounds.height, dy + pad)))
+                        }
+                        if dx < 0 {
+                            strips.append(RenderRect(x: max(bounds.x, bounds.x + bounds.width + dx - pad), y: bounds.y,
+                                                     width: min(bounds.width, -dx + pad), height: bounds.height))
+                        } else if dx > 0 {
+                            strips.append(RenderRect(x: bounds.x, y: bounds.y,
+                                                     width: min(bounds.width, dx + pad), height: bounds.height))
+                        }
+                        areas = strips
+                        scrolledLastFrame = (bounds, dx, dy)
+                    }
+                }
+            } else if shown.origin == origin {
+                if let scroll = typesetter.scrollUpdate(in: list, from: shown.list, in: bounds, pixelScale: scale, isWhole: Self.isWhole) {
+                    let pxDx = Int((scroll.dx * scale).rounded()), pxDy = Int((scroll.dy * scale).rounded())
+                    let vx = Int(((scroll.viewport.x - origin.x) * scale).rounded())
+                    let vy = Int(((scroll.viewport.y - origin.y) * scale).rounded())
+                    let vw = Int((scroll.viewport.width * scale).rounded())
+                    let vh = Int((scroll.viewport.height * scale).rounded())
+                    let srcX = vx + max(0, -pxDx), srcY = vy + max(0, -pxDy)
+                    let srcW = vw - abs(pxDx), srcH = vh - abs(pxDy)
+                    if srcW > 0, srcH > 0, skb_back_scroll(context, back, Int32(srcX), Int32(srcY), Int32(srcW), Int32(srcH),
+                                                           Int32(pxDx), Int32(pxDy)) != 0 {
+                        areas = scroll.dirty
+                        scrolledLastFrame = (scroll.viewport, scroll.dx, scroll.dy)
+                    }
+                }
+                if areas == nil {
+                    let changes = typesetter.changes(in: list, from: shown.list, in: bounds, pixelScale: scale, isWhole: Self.isWhole)
+                    if changes.isEmpty, !reading { return nil }
+                    if changes != [bounds] { areas = changes }
+                }
+            }
         }
         guard skb_back_begin(context, back, Double(scale)) != 0 else { return nil }
         skb_concat(context, 1, 0, 0, 1, -origin.x, -origin.y)
@@ -232,15 +284,14 @@ import QuartzCore
             effects = []
             skb_blend(context, Self.over)
         }
-        if let areas, let first = areas.first {
-            // All the areas at once: what draws in the box around them, when it is a small part of the list.
+        if let areas, !areas.isEmpty {
+            // All the areas at once: what draws in them, when they are a small part of the list.
             start()
             skb_save(context)
             skb_path_reset(context)
-            var (left, top, right, bottom) = (first.x, first.y, first.x + first.width, first.y + first.height)
+            var totalArea = 0.0
             for area in areas {
-                (left, top) = (min(left, area.x), min(top, area.y))
-                (right, bottom) = (max(right, area.x + area.width), max(bottom, area.y + area.height))
+                totalArea += area.width * area.height
                 skb_path_move(context, Float(area.x), Float(area.y))
                 skb_path_line(context, Float(area.x + area.width), Float(area.y))
                 skb_path_line(context, Float(area.x + area.width), Float(area.y + area.height))
@@ -249,8 +300,7 @@ import QuartzCore
             }
             skb_clip(context, 0, 0)
             skb_clear(context)
-            let box = RenderRect(x: left, y: top, width: right - left, height: bottom - top)
-            draw(box.width * box.height < bounds.width * bounds.height / 2 ? typesetter.part(of: list, in: box) : list)
+            draw(totalArea < bounds.width * bounds.height / 2 ? typesetter.part(of: list, in: areas) : list)
             skb_restore_to(context, count)
         } else if areas == nil {
             start()

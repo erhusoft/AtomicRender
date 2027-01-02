@@ -392,6 +392,17 @@ import ImageIO
         list.changes(from: old, in: bounds, pixelScale: pixelScale, extent: extent, isWhole: isWhole)
     }
 
+    /// Detects a clipped scroll update whose pixels can be blitted before repainting only the exposed strips.
+    func scrollUpdate(in list: RenderDisplayList, from old: RenderDisplayList, in bounds: RenderRect, pixelScale: Double,
+                      isWhole: (RenderCommand) -> Bool) -> RenderScrollUpdate? {
+        list.scrollUpdate(from: old, in: bounds, pixelScale: pixelScale, extent: extent, isWhole: isWhole)
+    }
+
+    /// What of `list` draws in any of `rects`, along with what applies to it.
+    func part(of list: RenderDisplayList, in rects: [RenderRect]) -> RenderDisplayList {
+        list.part(in: rects, extent: extent)
+    }
+
     /// How far what is in the group that opens at `index` of `list` draws.
     func area(ofScopeAt index: Int, in list: RenderDisplayList) -> RenderRect? {
         list.area(inScopeAt: index, extent: extent)
