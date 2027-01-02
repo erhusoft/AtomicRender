@@ -478,6 +478,37 @@ struct SkiaLayerRendererTests {
                 "gradient backdrop scroll: \(gradDiff)")
     }
 
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn), arguments: [0.0, 40.0])
+    func scrollInsideAMovedViewRepaintsWhatChangesAfterIt(shift: Double) throws {
+        let viewport = RenderRect(x: 10, y: 0, width: 180, height: 160)
+        func list(offsetY: Double, label: String) -> RenderDisplayList {
+            var cmds: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 260)), paint: .color(.white))]
+            cmds.append(.save)
+            cmds.append(.transform(.init(a: 1, b: 0, c: 0, d: 1, tx: 0, ty: shift)))
+            cmds.append(.save)
+            cmds.append(.clip(.rect(viewport)))
+            for row in 0..<16 {
+                let y = viewport.y + Double(row) * 24 - offsetY
+                cmds.append(.fill(.rect(.init(x: 16, y: y + 2, width: 150, height: 20)),
+                                  paint: .color(.init(red: Double(row) * 0.05, green: 0.3, blue: 0.7))))
+                cmds.append(.text(.init("Row \(row)", fontSize: 12, color: .white), in: .init(x: 22, y: y + 4, width: 120, height: 16)))
+            }
+            cmds.append(.restore)
+            cmds.append(.text(.init(label, fontSize: 14, color: .black), in: .init(x: 20, y: 172, width: 100, height: 16)))
+            cmds.append(.restore)
+            return RenderDisplayList(commands: cmds)
+        }
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        let frame = CGRect(x: 0, y: 0, width: 200, height: 260)
+        _ = try #require(renderer.renderAndRead(list(offsetY: 0, label: "First label"), origin: .init(x: 0, y: 0), frame: frame, scale: 2))
+        let next = list(offsetY: 20, label: "Other words")
+        let read = try #require(renderer.renderAndRead(next, origin: .init(x: 0, y: 0), frame: frame, scale: 2))
+        let fresh = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+        let whole = try #require(fresh.renderAndRead(next, origin: .init(x: 0, y: 0), frame: frame, scale: 2))
+        let gap = difference(whole.pixels, read.pixels)
+        #expect(renderer.scrolledLastFrame?.dy == -20 && gap.far == 0, "shift \(shift): \(gap)")
+    }
+
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
     func cachedEffectsAreReusedAcrossIntegerPixelShifts() throws {
         let area = RenderRect(x: 10, y: 5, width: 80, height: 50)

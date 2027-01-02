@@ -1086,7 +1086,9 @@ extension RenderDisplayList {
         }
 
         // Suffix after the scroll clip (e.g. scrollbars or overlays): repaint both their old (shifted) and new places.
+        // What is still open around the scroll clip, such as the transform of a view it is in, applies to them too.
         var oldSuffixPlace = RenderPlace(extent: extent)
+        for cmd in oldCmds[...oldEnd] { oldSuffixPlace.pass(cmd) }
         for idx in (oldEnd + 1)..<oldCmds.count {
             let cmd = oldCmds[idx]
             if let area = oldSuffixPlace.area(of: cmd) {
@@ -1103,6 +1105,7 @@ extension RenderDisplayList {
             oldSuffixPlace.pass(cmd)
         }
         var newSuffixPlace = RenderPlace(extent: extent)
+        for cmd in newCmds[...newEnd] { newSuffixPlace.pass(cmd) }
         for idx in (newEnd + 1)..<newCmds.count {
             let cmd = newCmds[idx]
             if let area = newSuffixPlace.area(of: cmd) {
