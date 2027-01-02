@@ -477,6 +477,142 @@ struct SkiaLayerRendererTests {
                 "gradient backdrop scroll: \(gradDiff)")
     }
 
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func scrollEdgeCasesMatchFullRedrawAndCoreGraphics() throws {
+        let viewport = RenderRect(x: 10, y: 10, width: 180, height: 140)
+        let frame = CGRect(x: 0, y: 0, width: 200, height: 160)
+        let origin = RenderPoint(x: 0, y: 0)
+        let gray = RenderColor(red: 0.85, green: 0.85, blue: 0.88)
+
+        func verify(_ name: String, first: RenderDisplayList, second: RenderDisplayList, scale: Double = 2,
+                    expectScroll: (dx: Double, dy: Double)?) throws {
+            let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+            _ = try #require(renderer.renderAndRead(first, origin: origin, frame: frame, scale: scale))
+            let read = try #require(renderer.renderAndRead(second, origin: origin, frame: frame, scale: scale))
+            var skia = read.pixels
+            for idx in stride(from: 0, to: skia.count, by: 4) { skia.swapAt(idx, idx + 2) }
+            let (native, fresh) = try pixels(second, width: 200, height: 160, scale: scale)
+            let vsNative = difference(native, skia)
+            let vsFresh = difference(fresh, skia)
+            if let expected = expectScroll {
+                #expect(renderer.scrolledLastFrame?.dx == expected.dx && renderer.scrolledLastFrame?.dy == expected.dy,
+                        "\(name) at \(scale)×: expected scroll \(expected), got \(String(describing: renderer.scrolledLastFrame))")
+            } else {
+                #expect(renderer.scrolledLastFrame == nil, "\(name) at \(scale)× should not scroll-blit")
+            }
+            #expect(vsNative.mean < 2 && vsNative.far < 0.01 && vsFresh.mean < 0.5 && vsFresh.far == 0,
+                    "\(name) at \(scale)×: vsNative=\(vsNative), vsFresh=\(vsFresh)")
+        }
+
+        // 1. Lazy rows with identical background paint color (robust anchor must still detect dy = -20).
+        func lazyRepeated(range: Range<Int>, offsetY: Double) -> RenderDisplayList {
+            var cmds: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)), paint: .color(.white)),
+                                         .save, .clip(.rect(viewport))]
+            for row in range {
+                let y = viewport.y + Double(row) * 24 - offsetY
+                cmds.append(.fill(.roundedRect(.init(x: viewport.x + 6, y: y + 2, width: 168, height: 20), radius: 4),
+                                  paint: .color(gray)))
+                cmds.append(.text(.init("Item \(row)", fontSize: 12), in: .init(x: viewport.x + 12, y: y + 4, width: 120, height: 16)))
+            }
+            cmds.append(.restore)
+            return RenderDisplayList(commands: cmds)
+        }
+        try verify("lazy repeated paints", first: lazyRepeated(range: 0..<12, offsetY: 24),
+                   second: lazyRepeated(range: 1..<13, offsetY: 44), expectScroll: (0, -20))
+
+        // 2. Pinned header inside the scroll clip (does not move with rows -> must fall back safely).
+        func pinnedInside(offsetY: Double) -> RenderDisplayList {
+            var cmds: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)), paint: .color(.white)),
+                                         .save, .clip(.rect(viewport))]
+            for row in 0..<12 {
+                let y = viewport.y + 24 + Double(row) * 24 - offsetY
+                cmds.append(.fill(.rect(.init(x: viewport.x + 6, y: y + 2, width: 168, height: 20)), paint: .color(gray)))
+                cmds.append(.text(.init("Row \(row)", fontSize: 12), in: .init(x: viewport.x + 12, y: y + 4, width: 120, height: 16)))
+            }
+            // Pinned header stays fixed at top of viewport.
+            cmds.append(.fill(.rect(.init(x: viewport.x, y: viewport.y, width: viewport.width, height: 22)), paint: .color(blue)))
+            cmds.append(.text(.init("Pinned", fontSize: 12, color: .white), in: .init(x: viewport.x + 8, y: viewport.y + 4, width: 80, height: 16)))
+            cmds.append(.restore)
+            return RenderDisplayList(commands: cmds)
+        }
+        try verify("pinned header inside", first: pinnedInside(offsetY: 0), second: pinnedInside(offsetY: 20), expectScroll: nil)
+
+        // 3. Floating translucent overlay drawn over the middle of the scroll (suffix).
+        func withOverlay(offsetY: Double) -> RenderDisplayList {
+            var cmds = lazyRepeated(range: 0..<12, offsetY: offsetY).commands
+            cmds.append(.fill(.roundedRect(.init(x: 60, y: 60, width: 80, height: 32), radius: 8),
+                              paint: .color(.init(red: 0.9, green: 0.2, blue: 0.2, alpha: 0.6))))
+            cmds.append(.text(.init("Overlay", fontSize: 12, color: .white), in: .init(x: 72, y: 68, width: 60, height: 16)))
+            return RenderDisplayList(commands: cmds)
+        }
+        try verify("overlay over scroll", first: withOverlay(offsetY: 0), second: withOverlay(offsetY: 20), expectScroll: (0, -20))
+
+        // 4. Horizontal scroll at 1× and 2×.
+        func horizontalScroll(offsetX: Double) -> RenderDisplayList {
+            var cmds: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)), paint: .color(.white)),
+                                         .save, .clip(.rect(viewport))]
+            for col in 0..<12 {
+                let x = viewport.x + Double(col) * 44 - offsetX
+                cmds.append(.fill(.roundedRect(.init(x: x + 2, y: viewport.y + 10, width: 38, height: 110), radius: 6),
+                                  paint: .color(.init(red: 0.2, green: 0.4 + Double(col % 4) * 0.12, blue: 0.8))))
+                cmds.append(.text(.init("C\(col)", fontSize: 12, color: .white), in: .init(x: x + 8, y: viewport.y + 20, width: 30, height: 16)))
+            }
+            cmds.append(.restore)
+            return RenderDisplayList(commands: cmds)
+        }
+        for scale in [1.0, 2.0] {
+            try verify("horizontal left", first: horizontalScroll(offsetX: 0), second: horizontalScroll(offsetX: 24),
+                       scale: scale, expectScroll: (-24, 0))
+            try verify("horizontal right", first: horizontalScroll(offsetX: 24), second: horizontalScroll(offsetX: 12),
+                       scale: scale, expectScroll: (12, 0))
+        }
+
+        // 5. Nested scrolls (inner horizontal scroll inside outer vertical scroll).
+        func nestedScroll(innerX: Double) -> RenderDisplayList {
+            let innerBox = RenderRect(x: 20, y: 40, width: 160, height: 80)
+            var cmds: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)), paint: .color(.white)),
+                                         .save, .clip(.rect(viewport)),
+                                         .fill(.rect(.init(x: viewport.x, y: viewport.y, width: viewport.width, height: 24)), paint: .color(gray)),
+                                         .save, .clip(.rect(innerBox))]
+            for col in 0..<10 {
+                let x = innerBox.x + Double(col) * 40 - innerX
+                cmds.append(.fill(.roundedRect(.init(x: x + 2, y: innerBox.y + 6, width: 34, height: 68), radius: 4), paint: .color(blue)))
+                cmds.append(.text(.init("N\(col)", fontSize: 11, color: .white), in: .init(x: x + 6, y: innerBox.y + 14, width: 26, height: 14)))
+            }
+            cmds.append(.restore)
+            cmds.append(.restore)
+            return RenderDisplayList(commands: cmds)
+        }
+        try verify("nested scroll", first: nestedScroll(innerX: 0), second: nestedScroll(innerX: 16), expectScroll: (-16, 0))
+
+        // 6. Translucent content over solid color backdrop.
+        func translucentRows(offsetY: Double) -> RenderDisplayList {
+            var cmds: [RenderCommand] = [.fill(.rect(.init(x: 0, y: 0, width: 200, height: 160)),
+                                               paint: .color(.init(red: 0.9, green: 0.95, blue: 1))),
+                                         .save, .clip(.rect(viewport))]
+            for row in 0..<12 {
+                let y = viewport.y + Double(row) * 24 - offsetY
+                cmds.append(.fill(.roundedRect(.init(x: viewport.x + 6, y: y + 2, width: 168, height: 20), radius: 4),
+                                  paint: .color(.init(red: 0.1, green: 0.4, blue: 0.9, alpha: 0.45))))
+                cmds.append(.text(.init("Fade \(row)", fontSize: 12), in: .init(x: viewport.x + 12, y: y + 4, width: 120, height: 16)))
+            }
+            cmds.append(.restore)
+            return RenderDisplayList(commands: cmds)
+        }
+        try verify("translucent over solid", first: translucentRows(offsetY: 0), second: translucentRows(offsetY: 20), expectScroll: (0, -20))
+
+        // 7. Scroll inside a layer (beginLayer) and inside root opacity (< 1) must NOT scroll-blit.
+        func inLayer(offsetY: Double) -> RenderDisplayList {
+            RenderDisplayList(commands: [.beginLayer(opacity: 0.7)] + lazyRepeated(range: 0..<10, offsetY: offsetY).commands + [.endLayer])
+        }
+        try verify("scroll inside beginLayer", first: inLayer(offsetY: 0), second: inLayer(offsetY: 20), expectScroll: nil)
+
+        func inRootOpacity(offsetY: Double) -> RenderDisplayList {
+            RenderDisplayList(commands: [.opacity(0.6)] + lazyRepeated(range: 0..<10, offsetY: offsetY).commands)
+        }
+        try verify("scroll inside root opacity", first: inRootOpacity(offsetY: 0), second: inRootOpacity(offsetY: 20), expectScroll: nil)
+    }
+
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn), arguments: [0.0, 40.0])
     func scrollInsideAMovedViewRepaintsWhatChangesAfterIt(shift: Double) throws {
         let viewport = RenderRect(x: 10, y: 0, width: 180, height: 160)

@@ -894,9 +894,35 @@ extension RenderDisplayList {
                 nonSeparableDepth += 1
             case .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter:
                 if nonSeparableDepth > 0 { nonSeparableDepth -= 1 }
-            case .opacity, .blend, .clipToMask:
-                if !stack.isEmpty, !stack[stack.count - 1].nonSeparable {
-                    stack[stack.count - 1].nonSeparable = true
+            case let .opacity(value):
+                if value < 1 {
+                    if !stack.isEmpty {
+                        if !stack[stack.count - 1].nonSeparable {
+                            stack[stack.count - 1].nonSeparable = true
+                            nonSeparableDepth += 1
+                        }
+                    } else {
+                        nonSeparableDepth += 1
+                    }
+                }
+            case let .blend(mode):
+                if mode != .normal {
+                    if !stack.isEmpty {
+                        if !stack[stack.count - 1].nonSeparable {
+                            stack[stack.count - 1].nonSeparable = true
+                            nonSeparableDepth += 1
+                        }
+                    } else {
+                        nonSeparableDepth += 1
+                    }
+                }
+            case .clipToMask:
+                if !stack.isEmpty {
+                    if !stack[stack.count - 1].nonSeparable {
+                        stack[stack.count - 1].nonSeparable = true
+                        nonSeparableDepth += 1
+                    }
+                } else {
                     nonSeparableDepth += 1
                 }
             default: break
@@ -957,12 +983,12 @@ extension RenderDisplayList {
             dy = t2.ty - t1.ty
             isTransformScroll = true
         } else {
-            // Coordinate-shifted scroll (e.g. AtomicCore ScrollView): find delta from a matching command near the middle.
-            func anchor(of cmd: RenderCommand) -> (kind: Int, rect: RenderRect)? {
+            // Coordinate-shifted scroll (e.g. AtomicCore ScrollView): find delta robustly without assuming unique paints.
+            func anchor(of cmd: RenderCommand) -> (priority: Int, rect: RenderRect)? {
                 switch cmd {
-                case let .text(_, r): return (1, r)
-                case let .image(_, r): return (2, r)
-                case let .fill(p, _, _): return axisAlignedRect(of: p).map { (3, $0) }
+                case let .text(_, r): return (0, r)
+                case let .image(_, r): return (0, r)
+                case let .fill(p, _, _): return axisAlignedRect(of: p).map { (1, $0) }
                 default: return nil
                 }
             }
@@ -974,22 +1000,65 @@ extension RenderDisplayList {
                 default: return false
                 }
             }
-            let mid = oldInner.startIndex + oldInner.count / 2
             var foundDelta: (Double, Double)?
-            // Try a few anchors near the middle of oldInner.
-            var checked = 0
-            for idx in stride(from: mid, to: oldInner.endIndex, by: 1) where checked < 12 {
-                guard let a1 = anchor(of: oldInner[idx]) else { continue }
-                checked += 1
-                for nIdx in newInner.indices where sameContent(oldInner[idx], newInner[nIdx]) {
-                    guard let a2 = anchor(of: newInner[nIdx]) else { continue }
+            // Fast path when command counts match (non-lazy ScrollView): compare same-position commands directly,
+            // confirming at least the first command agrees so lazy lists with equal counts fall through to voting.
+            if oldInner.count == newInner.count {
+                let mid = oldInner.startIndex + oldInner.count / 2
+                var checked = 0
+                for offset in 0..<oldInner.count where checked < 12 {
+                    let idx = oldInner.startIndex + ((mid - oldInner.startIndex + offset) % oldInner.count)
+                    guard let a1 = anchor(of: oldInner[idx]), sameContent(oldInner[idx], newInner[idx]),
+                          let a2 = anchor(of: newInner[idx]) else { continue }
+                    checked += 1
                     let cdx = a2.rect.x - a1.rect.x, cdy = a2.rect.y - a1.rect.y
-                    if cdx != 0 || cdy != 0 {
+                    if (cdx != 0 || cdy != 0),
+                       oldInner[oldInner.startIndex].equalsShifted(newInner[newInner.startIndex], dx: cdx, dy: cdy) {
                         foundDelta = (cdx, cdy)
                         break
                     }
                 }
-                if foundDelta != nil { break }
+            }
+            // General voting path (handles lazy lists and repeated row paints by requiring neighbor agreement).
+            if foundDelta == nil {
+                struct DeltaKey: Hashable { let px, py: Int }
+                var votes: [DeltaKey: (count: Int, dx: Double, dy: Double)] = [:]
+                let mid = oldInner.startIndex + oldInner.count / 2
+                var sampleIndices: [Int] = []
+                for pass in 0...1 {
+                    for offset in 0..<oldInner.count where sampleIndices.count < 16 {
+                        let idx = oldInner.startIndex + ((mid - oldInner.startIndex + offset) % oldInner.count)
+                        if let a = anchor(of: oldInner[idx]), a.priority == pass { sampleIndices.append(idx) }
+                    }
+                }
+                for idx in sampleIndices {
+                    guard let a1 = anchor(of: oldInner[idx]) else { continue }
+                    for nIdx in newInner.indices where sameContent(oldInner[idx], newInner[nIdx]) {
+                        guard let a2 = anchor(of: newInner[nIdx]) else { continue }
+                        let cdx = a2.rect.x - a1.rect.x, cdy = a2.rect.y - a1.rect.y
+                        guard cdx != 0 || cdy != 0 else { continue }
+                        guard abs(cdx * pixelScale - (cdx * pixelScale).rounded()) < 1e-3,
+                              abs(cdy * pixelScale - (cdy * pixelScale).rounded()) < 1e-3 else { continue }
+                        // Verify at least one neighbor agrees when multiple commands exist, to reject repeated paints.
+                        var neighborOK = oldInner.count == 1
+                        if !neighborOK, idx + 1 < oldInner.endIndex, nIdx + 1 < newInner.endIndex,
+                           oldInner[idx + 1].equalsShifted(newInner[nIdx + 1], dx: cdx, dy: cdy) { neighborOK = true }
+                        if !neighborOK, idx > oldInner.startIndex, nIdx > newInner.startIndex,
+                           oldInner[idx - 1].equalsShifted(newInner[nIdx - 1], dx: cdx, dy: cdy) { neighborOK = true }
+                        guard neighborOK else { continue }
+                        let key = DeltaKey(px: Int((cdx * pixelScale).rounded()), py: Int((cdy * pixelScale).rounded()))
+                        if let existing = votes[key] {
+                            votes[key] = (existing.count + 1, existing.dx, existing.dy)
+                        } else {
+                            votes[key] = (1, cdx, cdy)
+                        }
+                    }
+                }
+                if let best = votes.values.max(by: {
+                    $0.count != $1.count ? $0.count < $1.count : (abs($0.dx) + abs($0.dy)) > (abs($1.dx) + abs($1.dy))
+                }) {
+                    foundDelta = (best.dx, best.dy)
+                }
             }
             guard let (cdx, cdy) = foundDelta else { return nil }
             dx = cdx; dy = cdy
@@ -1011,18 +1080,27 @@ extension RenderDisplayList {
 
         if !isTransformScroll {
             // Verify every command in oldInner/newInner matches shifted by (dx, dy), allowing leading/trailing
-            // lazy items outside `overlap` to be dropped/added.
+            // lazy items outside `overlap` to be dropped/added (even when oldInner.count == newInner.count).
+            var exactMatch = false
             if oldInner.count == newInner.count {
+                exactMatch = true
                 var o = oldInner.startIndex, n = newInner.startIndex
                 while o < oldInner.endIndex {
-                    guard oldInner[o].equalsShifted(newInner[n], dx: dx, dy: dy) else { return nil }
+                    if !oldInner[o].equalsShifted(newInner[n], dx: dx, dy: dy) {
+                        exactMatch = false
+                        break
+                    }
                     o += 1; n += 1
                 }
-            } else {
+            }
+            if !exactMatch {
                 // Collect top-level spans of oldInner and newInner and verify the overlapping middle matches shifted.
                 func topLevelSpans(_ slice: ArraySlice<RenderCommand>) -> [(range: Range<Int>, area: RenderRect?)] {
                     var result: [(Range<Int>, RenderRect?)] = []
                     var place = RenderPlace(extent: extent)
+                    if cand.transform.tx != 0 || cand.transform.ty != 0 {
+                        place.pass(.transform(cand.transform))
+                    }
                     var idx = slice.startIndex
                     while idx < slice.endIndex {
                         let start = idx
