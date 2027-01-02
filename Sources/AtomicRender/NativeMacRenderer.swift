@@ -885,20 +885,72 @@ import ImageIO
 
     private static let controlBitmapCache = DrawingCache<ControlBitmapKey, CachedControlBitmap>(limit: 32 << 20)
 
-    /// Packs the system accent color (in sRGB under the control's appearance) so cache entries invalidate if it changes.
-    private static func systemAccentKey(isDark: Bool) -> UInt32 {
-        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
-        var packed: UInt32 = 0
-        appearance.performAsCurrentDrawingAppearance {
-            if let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
-                let r = UInt32(max(0, min(255, Int((srgb.redComponent * 255).rounded()))))
-                let g = UInt32(max(0, min(255, Int((srgb.greenComponent * 255).rounded()))))
-                let b = UInt32(max(0, min(255, Int((srgb.blueComponent * 255).rounded()))))
-                let a = UInt32(max(0, min(255, Int((srgb.alphaComponent * 255).rounded()))))
-                packed = (r << 24) | (g << 16) | (b << 8) | a
+    /// Caches the packed sRGB system accent color for light and dark appearances, invalidating only when macOS
+    /// posts `NSColor.systemColorsDidChangeNotification`.
+    internal final class SystemAccentCache: @unchecked Sendable {
+        static let shared = SystemAccentCache()
+        private let lock = NSLock()
+        private var light: UInt32?
+        private var dark: UInt32?
+        private var observer: NSObjectProtocol?
+        /// Optional test hook overriding the accent lookup to verify caching and invalidation without changing system settings.
+        internal var provider: ((Bool) -> UInt32)?
+
+        init() {
+            observer = NotificationCenter.default.addObserver(
+                forName: NSColor.systemColorsDidChangeNotification,
+                object: nil,
+                queue: nil
+            ) { [weak self] _ in
+                self?.invalidate()
             }
         }
-        return packed
+
+        internal func invalidate() {
+            lock.lock()
+            light = nil
+            dark = nil
+            lock.unlock()
+        }
+
+        internal func key(isDark: Bool) -> UInt32 {
+            lock.lock()
+            if let cached = isDark ? dark : light {
+                lock.unlock()
+                return cached
+            }
+            let override = provider
+            lock.unlock()
+
+            let computed = override?(isDark) ?? Self.compute(isDark: isDark)
+
+            lock.lock()
+            if isDark { dark = computed } else { light = computed }
+            lock.unlock()
+            return computed
+        }
+
+        private static func compute(isDark: Bool) -> UInt32 {
+            let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
+            var packed: UInt32 = 0
+            appearance.performAsCurrentDrawingAppearance {
+                if let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
+                    let r = UInt32(max(0, min(255, Int((srgb.redComponent * 255).rounded()))))
+                    let g = UInt32(max(0, min(255, Int((srgb.greenComponent * 255).rounded()))))
+                    let b = UInt32(max(0, min(255, Int((srgb.blueComponent * 255).rounded()))))
+                    let a = UInt32(max(0, min(255, Int((srgb.alphaComponent * 255).rounded()))))
+                    packed = (r << 24) | (g << 16) | (b << 8) | a
+                }
+            }
+            return packed
+        }
+    }
+
+    internal static var systemAccentCache: SystemAccentCache { SystemAccentCache.shared }
+
+    /// Packs the system accent color (in sRGB under the control's appearance) so cache entries invalidate if it changes.
+    private static func systemAccentKey(isDark: Bool) -> UInt32 {
+        SystemAccentCache.shared.key(isDark: isDark)
     }
 
     /// Whether what a control draws in `rect` is kept as an image. Rasterizing offscreen also keeps AppKit's
