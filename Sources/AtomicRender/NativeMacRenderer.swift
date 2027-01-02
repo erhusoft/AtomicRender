@@ -1389,18 +1389,28 @@ import ImageIO
                 || text.runs.contains(where: { $0.background != nil || $0.isUnderlined == true || $0.isStrikethrough == true })
         else { return ([], []) }
         let found = layout(for: text, in: rect)
-        let scale = hypot(matrix.a, matrix.b)
+        let scale = max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d))
         let strips = found.layout.strips(of: found.lines, color: found.color, scale: scale)
         guard text.isUnderlined || text.runs.contains(where: { $0.isUnderlined == true }) else { return (strips, []) }
-        guard matrix.b == 0, matrix.c == 0, matrix.a > 0, matrix.d > 0 else { return nil }
+        guard scale > 0 else { return nil }
+        let isAxisAligned = matrix.b == 0 && matrix.c == 0 && matrix.a > 0 && matrix.d > 0
         var underlines: [(line: Int, gradient: Int, image: CGImage, place: RenderRect)] = []
         for (number, shown) in found.lines.enumerated() {
             let passes = found.layout.underlineGradients(in: shown.line)
             guard !passes.isEmpty else { continue }
-            // In the pixels they fall on: whole ones, and the part of one the line starts at.
-            let x = matrix.a * (rect.x + shown.origin.x) + matrix.tx, y = matrix.d * (rect.y + shown.origin.y) + matrix.ty
-            let phase = (x: x - x.rounded(.down), y: y - y.rounded(.down))
-            let left = (x.rounded(.down) - 2 - matrix.tx) / matrix.a, top = (y.rounded(.down) - 2 - matrix.ty) / matrix.d
+            let phase: (x: Double, y: Double)
+            let left: Double, top: Double
+            if isAxisAligned {
+                // In the pixels they fall on: whole ones, and the part of one the line starts at.
+                let x = matrix.a * (rect.x + shown.origin.x) + matrix.tx, y = matrix.d * (rect.y + shown.origin.y) + matrix.ty
+                phase = (x: x - x.rounded(.down), y: y - y.rounded(.down))
+                left = (x.rounded(.down) - 2 - matrix.tx) / matrix.a
+                top = (y.rounded(.down) - 2 - matrix.ty) / matrix.d
+            } else {
+                phase = (0, 0)
+                left = rect.x + shown.origin.x - 2 / scale
+                top = rect.y + shown.origin.y - 2 / scale
+            }
             for gradient in passes {
                 let key = CachedTextLayout.UnderlineKey(line: number, gradient: gradient, scale: Int((scale * 100).rounded()),
                                                         x: Int((phase.x * 16).rounded()), y: Int((phase.y * 16).rounded()))
@@ -1449,19 +1459,29 @@ import ImageIO
         guard hasDecorations else {
             return (laid.runs, laid.cut, gradients, inlinePictures, [], [])
         }
-        let scale = hypot(matrix.a, matrix.b)
+        let scale = max(hypot(matrix.a, matrix.b), hypot(matrix.c, matrix.d))
         let strips = found.layout.strips(of: found.lines, color: found.color, scale: scale)
         guard hasUnderlines else {
             return (laid.runs, laid.cut, gradients, inlinePictures, strips, [])
         }
-        guard matrix.b == 0, matrix.c == 0, matrix.a > 0, matrix.d > 0 else { return nil }
+        guard scale > 0 else { return nil }
+        let isAxisAligned = matrix.b == 0 && matrix.c == 0 && matrix.a > 0 && matrix.d > 0
         var underlines: [(line: Int, gradient: Int, image: CGImage, place: RenderRect)] = []
         for (number, shown) in found.lines.enumerated() {
             let passes = found.layout.underlineGradients(in: shown.line)
             guard !passes.isEmpty else { continue }
-            let x = matrix.a * (rect.x + shown.origin.x) + matrix.tx, y = matrix.d * (rect.y + shown.origin.y) + matrix.ty
-            let phase = (x: x - x.rounded(.down), y: y - y.rounded(.down))
-            let left = (x.rounded(.down) - 2 - matrix.tx) / matrix.a, top = (y.rounded(.down) - 2 - matrix.ty) / matrix.d
+            let phase: (x: Double, y: Double)
+            let left: Double, top: Double
+            if isAxisAligned {
+                let x = matrix.a * (rect.x + shown.origin.x) + matrix.tx, y = matrix.d * (rect.y + shown.origin.y) + matrix.ty
+                phase = (x: x - x.rounded(.down), y: y - y.rounded(.down))
+                left = (x.rounded(.down) - 2 - matrix.tx) / matrix.a
+                top = (y.rounded(.down) - 2 - matrix.ty) / matrix.d
+            } else {
+                phase = (0, 0)
+                left = rect.x + shown.origin.x - 2 / scale
+                top = rect.y + shown.origin.y - 2 / scale
+            }
             for gradient in passes {
                 let key = CachedTextLayout.UnderlineKey(line: number, gradient: gradient, scale: Int((scale * 100).rounded()),
                                                         x: Int((phase.x * 16).rounded()), y: Int((phase.y * 16).rounded()))

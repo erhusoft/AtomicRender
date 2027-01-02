@@ -1276,5 +1276,70 @@ struct SkiaLayerRendererTests {
         #expect(difference(base, pressed).mean > 0.5, "pressed state did not update")
         #expect(scale1.count == 150 * 60 * 4 && base.count == 300 * 120 * 4)
     }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func transformedDecoratedTextMatchesCoreGraphicsWithoutDrawingApart() throws {
+        let angle1 = 8.0 * .pi / 180
+        let angle2 = -15.0 * .pi / 180
+        let rot1 = RenderTransform(a: cos(angle1), b: sin(angle1), c: -sin(angle1), d: cos(angle1), tx: 18, ty: 16)
+        let rot2 = RenderTransform(a: cos(angle2), b: sin(angle2), c: -sin(angle2), d: cos(angle2), tx: 14, ty: 38)
+        let skew = RenderTransform(a: 1.15, b: 0.12, c: -0.18, d: 1.05, tx: 14, ty: 18)
+        let grad = RenderPaint.linearGradient(
+            stops: [
+                RenderGradientStop(color: RenderColor(red: 0.85, green: 0.15, blue: 0.15, alpha: 1), location: 0),
+                RenderGradientStop(color: RenderColor(red: 0.12, green: 0.35, blue: 0.90, alpha: 1), location: 1),
+            ],
+            start: RenderPoint(x: 0, y: 0), end: RenderPoint(x: 130, y: 0)
+        )
+        func makeText(_ s: String, configure: (inout RenderText) -> Void) -> RenderText {
+            var t = RenderText(s, fontSize: 15, color: RenderColor(red: 0.1, green: 0.1, blue: 0.1, alpha: 1))
+            configure(&t)
+            return t
+        }
+        let cases: [(String, RenderTransform, RenderText)] = [
+            ("rotated underline", rot1, makeText("Rotated line") { $0.isUnderlined = true }),
+            ("rotated strike and bg", rot2, makeText("Strike & BG") {
+                $0.isStrikethrough = true
+                var run = RenderTextRun(location: 0, length: 11)
+                run.background = RenderColor(red: 1, green: 0.92, blue: 0.65, alpha: 1)
+                $0.runs = [run]
+            }),
+            ("rotated gradient underline+strike", rot1, makeText("Gradient deco") {
+                $0.isBold = true
+                $0.gradient = RenderTextGradient(grad)
+                $0.isUnderlined = true
+                $0.isStrikethrough = true
+            }),
+            ("skewed colored underline", skew, makeText("Skewed line") {
+                $0.color = RenderColor(red: 0.15, green: 0.2, blue: 0.3, alpha: 1)
+                $0.isUnderlined = true
+                $0.underlineStyle = .init(pattern: .solid, color: RenderColor(red: 0.85, green: 0.2, blue: 0.2, alpha: 1))
+            }),
+        ]
+        let bg = RenderColor(red: 1, green: 1, blue: 1, alpha: 1)
+        let width = 260, height = 100
+        for scale in [1.0, 2.0] {
+            let (blank, _) = try pixels(RenderDisplayList(commands: [.fill(.rect(RenderRect(x: 0, y: 0, width: Double(width), height: Double(height))), paint: .color(bg))]),
+                                        width: width, height: height, scale: scale)
+            for (name, transform, text) in cases {
+                let list = RenderDisplayList(commands: [
+                    .fill(.rect(RenderRect(x: 0, y: 0, width: Double(width), height: Double(height))), paint: .color(bg)),
+                    .save,
+                    .transform(transform),
+                    .text(text, in: RenderRect(x: 0, y: 0, width: 150, height: 30)),
+                    .restore,
+                ])
+                let (drawn, skia) = try pixels(list, width: width, height: height, scale: scale)
+                let diff = difference(drawn, skia)
+                #expect(diff.mean < 2, "\(name) at \(scale)x: \(diff)")
+                #expect(diff.far < 0.01, "\(name) at \(scale)x: \(diff)")
+                #expect(difference(blank, skia).mean > 0.5, "\(name) at \(scale)x looks blank")
+                let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer(shadowOffsetYSign: -1) })
+                _ = try #require(renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0),
+                                                        frame: CGRect(x: 0, y: 0, width: Double(width), height: Double(height)), scale: scale))
+                #expect(renderer.drawnApart == 0, "\(name) at \(scale)x drew apart: \(renderer.apartBreakdown)")
+            }
+        }
+    }
 }
 #endif

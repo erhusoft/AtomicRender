@@ -769,11 +769,12 @@ import QuartzCore
                     while let strip = under.first, strip.line == line { fill(strip, at: rect, alpha: a); under.removeFirst() }
                     while let run = runs.first, run.line == line { draw(run, at: rect, alpha: a); runs.removeFirst() }
                     while let underline = pictures.first, underline.line == line {
-                        // On the very pixels CoreText drew it for.
+                        // On the very pixels CoreText drew it for when axis-aligned; smoothed when rotated/transformed.
                         if let texture = texture(of: underline.image) {
                             let place = underline.place
+                            let quality: Int32 = (matrix.b == 0 && matrix.c == 0 && matrix.a > 0 && matrix.d > 0) ? 0 : 2
                             skb_image_draw_part(context, texture, 0, 0, 0, 0, Float(place.x), Float(place.y), Float(place.width),
-                                                Float(place.height), Float(a), 0, 1, 0, 0, 0, -1, 0, 0)
+                                                Float(place.height), Float(a), quality, 1, 0, 0, 0, -1, 0, 0)
                         }
                         pictures.removeFirst()
                     }
@@ -795,8 +796,9 @@ import QuartzCore
                 for underline in underlines where underline.gradient == fill.index {
                     if let texture = texture(of: underline.image) {
                         let place = underline.place
+                        let quality: Int32 = (matrix.b == 0 && matrix.c == 0 && matrix.a > 0 && matrix.d > 0) ? 0 : 2
                         skb_image_draw_part(context, texture, 0, 0, 0, 0, Float(place.x), Float(place.y), Float(place.width),
-                                            Float(place.height), 1, 0, 1, 0, 0, 0, -1, 0, 0)
+                                            Float(place.height), 1, quality, 1, 0, 0, 0, -1, 0, 0)
                     }
                 }
                 for item in inlinePictures where item.gradient == fill.index {
