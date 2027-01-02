@@ -133,6 +133,9 @@ import QuartzCore
     private lazy var typesetter = drawingApart()
     /// The fonts of Skia for the fonts of the runs, which are kept so that they are the same.
     private var fonts: [ObjectIdentifier: (font: CTFont, id: Int32)] = [:]
+    /// Reusable gradient stop buffers to avoid heap allocations per gradient command.
+    private var stopColors: [Float] = []
+    private var stopLocations: [Float] = []
     /// The pictures put on the GPU, with the frame each was last drawn in.
     private var pictures: [ObjectIdentifier: (image: CGImage, texture: Int32, frame: Int)] = [:]
     private var frame = 0
@@ -192,7 +195,7 @@ import QuartzCore
 
     /// What is drawn whole or not at all when part of a frame is drawn again: what CoreGraphics draws apart. Skia draws a
     /// shadow, or a conic gradient, in part as it draws it whole.
-    private static func isWhole(_ command: RenderCommand) -> Bool {
+    private nonisolated static func isWhole(_ command: RenderCommand) -> Bool {
         switch command {
         case .beginLayer: false
         case .fill(_, .conicGradient, _), .stroke(_, .conicGradient, _): false
@@ -303,17 +306,23 @@ import QuartzCore
             // All the areas at once: what draws in them, when they are a small part of the list.
             start()
             skb_save(context)
-            skb_path_reset(context)
             var totalArea = 0.0
-            for area in areas {
-                totalArea += area.width * area.height
-                skb_path_move(context, Float(area.x), Float(area.y))
-                skb_path_line(context, Float(area.x + area.width), Float(area.y))
-                skb_path_line(context, Float(area.x + area.width), Float(area.y + area.height))
-                skb_path_line(context, Float(area.x), Float(area.y + area.height))
-                skb_path_close(context)
+            if areas.count == 1 {
+                let area = areas[0]
+                totalArea = area.width * area.height
+                skb_clip_rect(context, Float(area.x), Float(area.y), Float(area.width), Float(area.height), 0)
+            } else {
+                skb_path_reset(context)
+                for area in areas {
+                    totalArea += area.width * area.height
+                    skb_path_move(context, Float(area.x), Float(area.y))
+                    skb_path_line(context, Float(area.x + area.width), Float(area.y))
+                    skb_path_line(context, Float(area.x + area.width), Float(area.y + area.height))
+                    skb_path_line(context, Float(area.x), Float(area.y + area.height))
+                    skb_path_close(context)
+                }
+                skb_clip(context, 0, 0)
             }
-            skb_clip(context, 0, 0)
             skb_clear(context)
             draw(totalArea < bounds.width * bounds.height / 2 ? typesetter.part(of: list, in: areas) : list)
             skb_restore_to(context, count)
@@ -339,12 +348,21 @@ import QuartzCore
         let size = layer.drawableSize
         var index = 0
         while index < commands.count {
-            var command = commands[index]
             // A layer goes as far as what is in it, so that it is the same whatever part of the window is drawn.
-            if case let .beginLayer(opacity, shadow, nil) = command {
-                command = .beginLayer(opacity: opacity, shadow: shadow, bounds: typesetter.area(ofScopeAt: index, in: list))
+            if case let .beginLayer(opacity, shadow, nil) = commands[index] {
+                let bounded = RenderCommand.beginLayer(opacity: opacity, shadow: shadow,
+                                                       bounds: typesetter.area(ofScopeAt: index, in: list))
+                lastApartReason = nil
+                if run(bounded) {
+                    index += 1
+                    continue
+                }
+                let end = Self.end(of: commands, from: index)
+                drawApart(commands[index..<end], size: size, reason: lastApartReason ?? Self.apartReason(of: bounded))
+                index = end
+                continue
             }
-            if let effectBounds = Self.cacheableEffectBounds(command) {
+            if let effectBounds = Self.cacheableEffectBounds(commands[index]) {
                 let end = Self.endOfScope(in: commands, from: index)
                 let slice = commands[index..<end]
                 let bucket = EffectBucket(matrix: matrix, bounds: effectBounds, count: slice.count)
@@ -365,23 +383,23 @@ import QuartzCore
                 }
                 nextCache = PendingCache(bucket: bucket, commands: Array(slice), matrix: matrix)
                 lastApartReason = nil
-                let drawn = run(command)
+                let drawn = run(commands[index])
                 nextCache = nil
                 if drawn {
                     index += 1
                     continue
                 }
-                drawApart(slice, size: size, reason: lastApartReason ?? Self.apartReason(of: command))
+                drawApart(slice, size: size, reason: lastApartReason ?? Self.apartReason(of: commands[index]))
                 index = end
                 continue
             }
             lastApartReason = nil
-            if Self.isDrawn(command), run(command) {
+            if Self.isDrawn(commands[index]), run(commands[index]) {
                 index += 1
                 continue
             }
             let end = Self.end(of: commands, from: index)
-            drawApart(commands[index..<end], size: size, reason: lastApartReason ?? Self.apartReason(of: command))
+            drawApart(commands[index..<end], size: size, reason: lastApartReason ?? Self.apartReason(of: commands[index]))
             index = end
         }
     }
@@ -404,7 +422,7 @@ import QuartzCore
     }
 
     /// The bounds of `command` when it opens an offscreen effect whose filtered texture can be reused.
-    private static func cacheableEffectBounds(_ command: RenderCommand) -> RenderRect? {
+    private nonisolated static func cacheableEffectBounds(_ command: borrowing RenderCommand) -> RenderRect? {
         switch command {
         case let .beginBlur(_, bounds), let .beginColorMatrix(_, bounds):
             return bounds
@@ -422,12 +440,11 @@ import QuartzCore
     }
 
     /// Where the scope opened at `start` ends (index past its matching close command).
-    private static func endOfScope(in commands: [RenderCommand], from start: Int) -> Int {
+    private nonisolated static func endOfScope(in commands: [RenderCommand], from start: Int) -> Int {
         var depth = 0, index = start
         while index < commands.count {
-            let command = commands[index]
-            if opens(command) { depth += 1 }
-            else if closes(command) {
+            if opens(commands[index]) { depth += 1 }
+            else if closes(commands[index]) {
                 depth -= 1
                 if depth == 0 { return index + 1 }
             }
@@ -439,7 +456,7 @@ import QuartzCore
     // MARK: What Skia draws
 
     /// Whether Skia draws `command` itself.
-    private static func isDrawn(_ command: RenderCommand) -> Bool {
+    private nonisolated static func isDrawn(_ command: borrowing RenderCommand) -> Bool {
         switch command {
         case let .fill(_, paint, _), let .stroke(_, paint, _):
             return isDrawn(paint)
@@ -469,10 +486,16 @@ import QuartzCore
     }
 
     /// Whether Skia paints `paint` itself: a color, or a gradient CoreGraphics would draw too.
-    private static func isDrawn(_ paint: RenderPaint) -> Bool {
+    private nonisolated static func isDrawn(_ paint: borrowing RenderPaint) -> Bool {
         func valid(_ stops: [RenderGradientStop]) -> Bool {
-            !stops.isEmpty && stops.allSatisfy { $0.location.isFinite && (0...1).contains($0.location) }
-                && zip(stops, stops.dropFirst()).allSatisfy { $0.location <= $1.location }
+            guard !stops.isEmpty else { return false }
+            var previous = -Double.infinity
+            for stop in stops {
+                let loc = stop.location
+                if !loc.isFinite || loc < 0 || loc > 1 || loc < previous { return false }
+                previous = loc
+            }
+            return true
         }
         switch paint {
         case .color: return true
@@ -486,15 +509,28 @@ import QuartzCore
     }
 
     /// Makes the fills and strokes that follow paint the gradient `paint`, until `skb_shader_clear`.
-    private func setShader(_ paint: RenderPaint) {
-        func stops(_ stops: [RenderGradientStop], _ set: (UnsafePointer<Float>, UnsafePointer<Float>, Int32) -> Void) {
-            // One stop is its color all over.
-            let stops = stops.count == 1 ? [RenderGradientStop(color: stops[0].color, location: 0),
-                                            RenderGradientStop(color: stops[0].color, location: 1)] : stops
-            let colors = stops.flatMap { [Float($0.color.red), Float($0.color.green), Float($0.color.blue), Float($0.color.alpha)] }
-            let locations = stops.map { Float($0.location) }
-            colors.withUnsafeBufferPointer { c in
-                locations.withUnsafeBufferPointer { l in set(c.baseAddress!, l.baseAddress!, Int32(stops.count)) }
+    private func setShader(_ paint: borrowing RenderPaint) {
+        func stops(_ list: [RenderGradientStop], _ set: (UnsafePointer<Float>, UnsafePointer<Float>, Int32) -> Void) {
+            stopColors.removeAll(keepingCapacity: true)
+            stopLocations.removeAll(keepingCapacity: true)
+            if list.count == 1 {
+                let c = list[0].color
+                let r = Float(c.red), g = Float(c.green), b = Float(c.blue), a = Float(c.alpha)
+                stopColors.append(r); stopColors.append(g); stopColors.append(b); stopColors.append(a)
+                stopColors.append(r); stopColors.append(g); stopColors.append(b); stopColors.append(a)
+                stopLocations.append(0); stopLocations.append(1)
+            } else {
+                for stop in list {
+                    stopColors.append(Float(stop.color.red))
+                    stopColors.append(Float(stop.color.green))
+                    stopColors.append(Float(stop.color.blue))
+                    stopColors.append(Float(stop.color.alpha))
+                    stopLocations.append(Float(stop.location))
+                }
+            }
+            let count = Int32(stopLocations.count)
+            stopColors.withUnsafeBufferPointer { c in
+                stopLocations.withUnsafeBufferPointer { l in set(c.baseAddress!, l.baseAddress!, count) }
             }
         }
         switch paint {
@@ -511,14 +547,14 @@ import QuartzCore
         }
     }
 
-    private static func opens(_ command: RenderCommand) -> Bool {
+    private nonisolated static func opens(_ command: borrowing RenderCommand) -> Bool {
         switch command {
         case .save, .beginLayer, .beginBlend, .beginMask, .beginProjection, .beginBlur, .beginColorMatrix, .beginFilter: true
         default: false
         }
     }
 
-    private static func closes(_ command: RenderCommand) -> Bool {
+    private nonisolated static func closes(_ command: borrowing RenderCommand) -> Bool {
         switch command {
         case .restore, .endLayer, .endMask, .endProjection, .endBlur, .endColorMatrix, .endFilter: true
         default: false
@@ -526,22 +562,40 @@ import QuartzCore
     }
 
     /// Where a run of what Skia does not draw, from `start`, ends: whole groups, up to the next thing it draws.
-    private static func end(of commands: [RenderCommand], from start: Int) -> Int {
+    private nonisolated static func end(of commands: [RenderCommand], from start: Int) -> Int {
         var depth = 0, index = start
         while index < commands.count {
-            let command = commands[index]
-            if closes(command) {
+            if closes(commands[index]) {
                 if depth == 0 { break }
                 depth -= 1
-            } else if opens(command) {
+            } else if opens(commands[index]) {
                 depth += 1
             }
             index += 1
             if depth == 0, index < commands.count, isDrawn(commands[index]) || closes(commands[index]) { break }
             // A text Skia could not set alone is drawn apart alone.
-            if depth == 0, index - start == 1, case .text = command { break }
+            if depth == 0, index - start == 1, case .text = commands[index - 1] { break }
         }
         return max(index, start + 1)
+    }
+
+    /// Returns the rectangle when `path` is a simple axis-aligned 4-corner rectangle (`RenderPath.rect`).
+    private nonisolated static func axisAlignedRect(of path: borrowing RenderPath) -> (x: Float, y: Float, w: Float, h: Float)? {
+        guard path.primitive == nil, path.elements.count == 5,
+              case let .move(p0) = path.elements[0],
+              case let .line(p1) = path.elements[1],
+              case let .line(p2) = path.elements[2],
+              case let .line(p3) = path.elements[3],
+              case .close = path.elements[4] else { return nil }
+        if p0.y == p1.y && p1.x == p2.x && p2.y == p3.y && p3.x == p0.x {
+            let minX = min(p0.x, p2.x), minY = min(p0.y, p2.y)
+            return (Float(minX), Float(minY), Float(abs(p2.x - p0.x)), Float(abs(p2.y - p0.y)))
+        }
+        if p0.x == p1.x && p1.y == p2.y && p2.x == p3.x && p3.y == p0.y {
+            let minX = min(p0.x, p2.x), minY = min(p0.y, p2.y)
+            return (Float(minX), Float(minY), Float(abs(p2.x - p0.x)), Float(abs(p2.y - p0.y)))
+        }
+        return nil
     }
 
     private func build(_ path: RenderPath) {
@@ -567,10 +621,10 @@ import QuartzCore
         }
     }
 
-    private static func cap(_ cap: RenderStroke.LineCap) -> Int32 { cap == .round ? 1 : cap == .square ? 2 : 0 }
+    private nonisolated static func cap(_ cap: RenderStroke.LineCap) -> Int32 { cap == .round ? 1 : cap == .square ? 2 : 0 }
 
     /// Draws `command`; false when it is to be drawn apart.
-    private func run(_ command: RenderCommand) -> Bool {
+    private func run(_ command: borrowing RenderCommand) -> Bool {
         let a = alpha.last ?? 1
         switch command {
         case let .fill(path, .color(c), _) where path.primitive != nil:
@@ -588,8 +642,12 @@ import QuartzCore
                            Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
             }
         case let .fill(path, .color(c), rule):
-            build(path)
-            skb_fill(context, rule == .evenOdd ? 1 : 0, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
+            if let r = Self.axisAlignedRect(of: path) {
+                skb_rect(context, r.x, r.y, r.w, r.h, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
+            } else {
+                build(path)
+                skb_fill(context, rule == .evenOdd ? 1 : 0, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
+            }
         case let .fill(path, .shader(shader), rule):
             guard let shaders else { return false }
             build(path)
@@ -604,9 +662,13 @@ import QuartzCore
                 }
             }
         case let .fill(path, paint, rule):
-            build(path)
             setShader(paint)
-            skb_fill(context, rule == .evenOdd ? 1 : 0, 0, 0, 0, Float(a))
+            if let r = Self.axisAlignedRect(of: path) {
+                skb_rect(context, r.x, r.y, r.w, r.h, 0, 0, 0, Float(a))
+            } else {
+                build(path)
+                skb_fill(context, rule == .evenOdd ? 1 : 0, 0, 0, 0, Float(a))
+            }
             skb_shader_clear(context)
         case let .stroke(path, .shader(shader), style):
             guard let shaders else { return false }
@@ -631,37 +693,39 @@ import QuartzCore
             build(path)
             stroke(style, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
         case let .text(text, rect):
-            guard let laid = typesetter.glyphRuns(of: text, in: rect) else {
-                lastApartReason = "text(glyphRuns nil)"
+            guard let laid = typesetter.textDrawing(of: text, in: rect, matrix: matrix) else {
+                lastApartReason = "text(decorations nil)"
                 return false
             }
-            let gradients = typesetter.gradientFills(of: text, in: rect)
-            guard gradients.allSatisfy({ Self.isDrawn($0.paint) }) else {
-                lastApartReason = "text(unsupported gradient)"
-                return false
+            let gradients = laid.gradients
+            if !gradients.isEmpty {
+                for g in gradients {
+                    guard Self.isDrawn(g.paint) else {
+                        lastApartReason = "text(unsupported gradient)"
+                        return false
+                    }
+                }
             }
-            let inlinePictures = typesetter.inlinePictures(of: text, in: rect)
-            guard inlinePictures.allSatisfy({
-                let place = RenderRect(x: rect.x + $0.rect.x, y: rect.y + $0.rect.y, width: $0.rect.width, height: $0.rect.height)
-                return picture(of: $0.image, in: place) != nil
-            }) else {
-                lastApartReason = "text(unresolved inline image)"
-                return false
+            let inlinePictures = laid.inlinePictures
+            if !inlinePictures.isEmpty {
+                for item in inlinePictures {
+                    let place = RenderRect(x: rect.x + item.rect.x, y: rect.y + item.rect.y, width: item.rect.width, height: item.rect.height)
+                    guard picture(of: item.image, in: place) != nil else {
+                        lastApartReason = "text(unresolved inline image)"
+                        return false
+                    }
+                }
             }
             if let cut = laid.cut {
                 skb_save(context)
-                skb_path_reset(context)
-                skb_path_move(context, Float(rect.x), Float(rect.y - 1_000_000))
-                skb_path_line(context, Float(rect.x + cut), Float(rect.y - 1_000_000))
-                skb_path_line(context, Float(rect.x + cut), Float(rect.y + 1_000_000))
-                skb_path_line(context, Float(rect.x), Float(rect.y + 1_000_000))
-                skb_path_close(context)
-                skb_clip(context, 0, 1)
+                skb_clip_rect(context, Float(rect.x), Float(rect.y - 1_000_000), Float(cut), 2_000_000, 1)
             }
-            guard let (strips, underlines) = typesetter.decorations(of: text, in: rect, matrix: matrix) else {
+            let strips = laid.strips
+            let underlines = laid.underlines
+            if gradients.isEmpty && strips.isEmpty && underlines.isEmpty && inlinePictures.isEmpty {
+                for glyphRun in laid.runs { draw(glyphRun, at: rect, alpha: a) }
                 if laid.cut != nil { skb_restore(context) }
-                lastApartReason = "text(decorations nil)"
-                return false
+                return true
             }
             // Line by line: backgrounds, plain letters, plain/own-colored underlines, inline images, and plain/own-colored strikethroughs.
             var runs = laid.runs.filter { $0.gradient < 0 }[...]
@@ -962,11 +1026,19 @@ import QuartzCore
             skb_concat(context, t.a, t.b, t.c, t.d, t.tx, t.ty)
             matrix = CGAffineTransform(a: t.a, b: t.b, c: t.c, d: t.d, tx: t.tx, ty: t.ty).concatenating(matrix)
         case let .clip(path, rule):
-            build(path)
-            skb_clip(context, rule == .evenOdd ? 1 : 0, 1)
+            if let r = Self.axisAlignedRect(of: path) {
+                skb_clip_rect(context, r.x, r.y, r.w, r.h, 1)
+            } else {
+                build(path)
+                skb_clip(context, rule == .evenOdd ? 1 : 0, 1)
+            }
         case let .clipAliased(path, rule):
-            build(path)
-            skb_clip(context, rule == .evenOdd ? 1 : 0, 0)
+            if let r = Self.axisAlignedRect(of: path) {
+                skb_clip_rect(context, r.x, r.y, r.w, r.h, 0)
+            } else {
+                build(path)
+                skb_clip(context, rule == .evenOdd ? 1 : 0, 0)
+            }
         case let .opacity(o):
             alpha[alpha.count - 1] = a * o
         case let .beginLayer(opacity, shadow?, bounds):
@@ -1004,7 +1076,7 @@ import QuartzCore
     }
 
     /// How Skia numbers `mode`, with plus darker, which it does not have, as 100.
-    private static func skia(_ mode: RenderBlendMode) -> Int32? {
+    private nonisolated static func skia(_ mode: RenderBlendMode) -> Int32? {
         switch mode {
         case .clear: 0
         case .copy: 1
@@ -1063,14 +1135,8 @@ import QuartzCore
 
     private func fill(_ strip: RenderTextLayout.Strip, at rect: RenderRect, alpha: Double) {
         let place = strip.rect.offsetBy(dx: rect.x, dy: rect.y)
-        skb_path_reset(context)
-        skb_path_move(context, Float(place.minX), Float(place.minY))
-        skb_path_line(context, Float(place.maxX), Float(place.minY))
-        skb_path_line(context, Float(place.maxX), Float(place.maxY))
-        skb_path_line(context, Float(place.minX), Float(place.maxY))
-        skb_path_close(context)
         let (r, g, b, a) = strip.rgba
-        skb_fill(context, 0, r, g, b, a * Float(alpha))
+        skb_rect(context, Float(place.minX), Float(place.minY), Float(place.width), Float(place.height), r, g, b, a * Float(alpha))
     }
 
     private static let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
@@ -1113,15 +1179,21 @@ import QuartzCore
         return (Float(bounds.x - pixel), Float(bounds.y - pixel), Float(bounds.width + 2 * pixel), Float(bounds.height + 2 * pixel))
     }
 
-    private static func isColor(_ paint: RenderPaint) -> Bool {
-        if case .color = paint { return true }
-        return false
+    private nonisolated static func isColor(_ paint: borrowing RenderPaint) -> Bool {
+        switch paint {
+        case .color: true
+        default: false
+        }
     }
 
     /// Strokes the path that is built in `style`, with the color or the shader that is set.
     private func stroke(_ style: RenderStroke, _ r: Float, _ g: Float, _ b: Float, _ a: Float) {
-        let dash = style.dash.map(Float.init)
         let join: Int32 = style.lineJoin == .round ? 1 : style.lineJoin == .bevel ? 2 : 0
+        if style.dash.isEmpty {
+            skb_stroke(context, Float(style.width), Self.cap(style.lineCap), join, Float(style.miterLimit), nil, 0, 0, r, g, b, a)
+            return
+        }
+        let dash = style.dash.map(Float.init)
         dash.withUnsafeBufferPointer { d in
             skb_stroke(context, Float(style.width), Self.cap(style.lineCap), join, Float(style.miterLimit), d.baseAddress,
                        Int32(d.count), Float(style.dashPhase), r, g, b, a)
@@ -1130,7 +1202,7 @@ import QuartzCore
 
     // MARK: What CoreGraphics draws apart
 
-    private static func imageApartReason(of image: RenderImage) -> String {
+    private nonisolated static func imageApartReason(of image: RenderImage) -> String {
         switch image.source {
         case .systemSymbol: return "image(systemSymbol unresolved)"
         case .named: return "image(named unresolved)"
@@ -1140,7 +1212,7 @@ import QuartzCore
         }
     }
 
-    private static func apartReason(of command: RenderCommand) -> String {
+    private nonisolated static func apartReason(of command: borrowing RenderCommand) -> String {
         switch command {
         case let .fill(_, paint, _):
             if case .shader = paint { return "fill(shader)" }

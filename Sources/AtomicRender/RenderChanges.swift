@@ -955,19 +955,6 @@ extension RenderDisplayList {
         guard let oldEnd = matchingRestore(in: oldCmds, from: cand.saveIndex),
               let newEnd = matchingRestore(in: newCmds, from: cand.saveIndex) else { return nil }
 
-        // Prefix before the scroll clip must not paint a non-uniform backdrop inside `viewport`.
-        var prefixPlace = RenderPlace(extent: extent)
-        for idx in 0..<cand.saveIndex {
-            let cmd = newCmds[idx]
-            if let area = prefixPlace.area(of: cmd), area.meets(viewport) {
-                guard case let .fill(path, .color, .nonZero) = cmd,
-                      let fillRect = axisAlignedRect(of: path),
-                      fillRect.applying(RenderTransform()).contains(viewport) || area.contains(viewport)
-                else { return nil }
-            }
-            prefixPlace.pass(cmd)
-        }
-
         let innerStart = cand.saveIndex + 2
         guard innerStart < oldEnd, innerStart < newEnd else { return nil }
         let oldInner = oldCmds[innerStart..<oldEnd]
@@ -984,7 +971,7 @@ extension RenderDisplayList {
             isTransformScroll = true
         } else {
             // Coordinate-shifted scroll (e.g. AtomicCore ScrollView): find delta robustly without assuming unique paints.
-            func anchor(of cmd: RenderCommand) -> (priority: Int, rect: RenderRect)? {
+            func anchor(of cmd: borrowing RenderCommand) -> (priority: Int, rect: RenderRect)? {
                 switch cmd {
                 case let .text(_, r): return (0, r)
                 case let .image(_, r): return (0, r)
@@ -992,11 +979,25 @@ extension RenderDisplayList {
                 default: return nil
                 }
             }
-            func sameContent(_ a: RenderCommand, _ b: RenderCommand) -> Bool {
-                switch (a, b) {
-                case let (.text(t1, r1), .text(t2, r2)): return t1 == t2 && abs(r1.width - r2.width) < 1e-4 && abs(r1.height - r2.height) < 1e-4
-                case let (.image(i1, r1), .image(i2, r2)): return i1 == i2 && abs(r1.width - r2.width) < 1e-4 && abs(r1.height - r2.height) < 1e-4
-                case let (.fill(_, p1, f1), .fill(_, p2, f2)): return f1 == f2 && p1 == p2
+            func sameContent(_ a: borrowing RenderCommand, _ b: borrowing RenderCommand) -> Bool {
+                switch a {
+                case let .text(t1, r1):
+                    switch b {
+                    case let .text(t2, r2):
+                        return abs(r1.width - r2.width) < 1e-4 && abs(r1.height - r2.height) < 1e-4 && t1 == t2
+                    default: return false
+                    }
+                case let .image(i1, r1):
+                    switch b {
+                    case let .image(i2, r2):
+                        return abs(r1.width - r2.width) < 1e-4 && abs(r1.height - r2.height) < 1e-4 && i1 == i2
+                    default: return false
+                    }
+                case let .fill(_, p1, f1):
+                    switch b {
+                    case let .fill(_, p2, f2): return f1 == f2 && p1 == p2
+                    default: return false
+                    }
                 default: return false
                 }
             }
@@ -1004,6 +1005,23 @@ extension RenderDisplayList {
             // Fast path when command counts match (non-lazy ScrollView): compare same-position commands directly,
             // confirming at least the first command agrees so lazy lists with equal counts fall through to voting.
             if oldInner.count == newInner.count {
+                // Quick reject for non-scroll scenes (e.g. animations inside a clipped canvas): if multiple sampled
+                // drawable commands across the clip are completely unchanged at the same index, nothing scrolled.
+                let step = max(1, oldInner.count / 12)
+                var unchangedDrawables = 0
+                var probe = oldInner.startIndex
+                while probe < oldInner.endIndex {
+                    switch oldInner[probe] {
+                    case .text, .image, .stroke:
+                        if oldInner[probe] == newInner[probe] {
+                            unchangedDrawables += 1
+                            if unchangedDrawables >= 2 { return nil }
+                        }
+                    default:
+                        break
+                    }
+                    probe += step
+                }
                 let mid = oldInner.startIndex + oldInner.count / 2
                 var checked = 0
                 for offset in 0..<oldInner.count where checked < 12 {
@@ -1026,15 +1044,19 @@ extension RenderDisplayList {
                 let mid = oldInner.startIndex + oldInner.count / 2
                 var sampleIndices: [Int] = []
                 for pass in 0...1 {
-                    for offset in 0..<oldInner.count where sampleIndices.count < 16 {
+                    for offset in 0..<oldInner.count where sampleIndices.count < 8 {
                         let idx = oldInner.startIndex + ((mid - oldInner.startIndex + offset) % oldInner.count)
                         if let a = anchor(of: oldInner[idx]), a.priority == pass { sampleIndices.append(idx) }
                     }
                 }
+                let searchRadius = 64
                 for idx in sampleIndices {
                     guard let a1 = anchor(of: oldInner[idx]) else { continue }
-                    for nIdx in newInner.indices where sameContent(oldInner[idx], newInner[nIdx]) {
-                        guard let a2 = anchor(of: newInner[nIdx]) else { continue }
+                    let lo = max(newInner.startIndex, idx - searchRadius)
+                    let hi = min(newInner.endIndex, idx + searchRadius + 1)
+                    for nIdx in lo..<hi {
+                        guard sameContent(oldInner[idx], newInner[nIdx]),
+                              let a2 = anchor(of: newInner[nIdx]) else { continue }
                         let cdx = a2.rect.x - a1.rect.x, cdy = a2.rect.y - a1.rect.y
                         guard cdx != 0 || cdy != 0 else { continue }
                         guard abs(cdx * pixelScale - (cdx * pixelScale).rounded()) < 1e-3,
@@ -1143,6 +1165,20 @@ extension RenderDisplayList {
                     }
                 }
             }
+        }
+
+        // Prefix before the scroll clip must not paint a non-uniform backdrop inside `viewport`.
+        // Checked after confirming a valid scroll delta so non-scroll frames skip RenderPlace/extent work.
+        var prefixPlace = RenderPlace(extent: extent)
+        for idx in 0..<cand.saveIndex {
+            let cmd = newCmds[idx]
+            if let area = prefixPlace.area(of: cmd), area.meets(viewport) {
+                guard case let .fill(path, .color, .nonZero) = cmd,
+                      let fillRect = axisAlignedRect(of: path),
+                      fillRect.applying(RenderTransform()).contains(viewport) || area.contains(viewport)
+                else { return nil }
+            }
+            prefixPlace.pass(cmd)
         }
 
         // Build dirty rects: newly exposed strip(s) + any suffix/overlay rects (old shifted + new).

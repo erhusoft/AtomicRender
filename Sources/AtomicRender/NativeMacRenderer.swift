@@ -1297,6 +1297,16 @@ import ImageIO
         let resolvedColor: RenderColor
         let width: Int
         let height: Int
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(text.string)
+            hasher.combine(text.fontSize)
+            hasher.combine(text.weight)
+            hasher.combine(text.runs.count)
+            hasher.combine(resolvedColor)
+            hasher.combine(width)
+            hasher.combine(height)
+        }
     }
 
     private final class CachedTextLayout {
@@ -1386,6 +1396,66 @@ import ImageIO
             }
         }
         return (strips, underlines)
+    }
+
+    /// Single-lookup text layout data for Skia: resolves `layout(for:in:)` once and computes only what the text uses.
+    func textDrawing(of text: RenderText, in rect: RenderRect, matrix: CGAffineTransform) -> (
+        runs: [RenderTextLayout.GlyphRun],
+        cut: Double?,
+        gradients: [(index: Int, paint: RenderPaint, area: CGRect)],
+        inlinePictures: [RenderTextLayout.InlinePicture],
+        strips: [RenderTextLayout.Strip],
+        underlines: [(line: Int, gradient: Int, image: CGImage, place: RenderRect)]
+    )? {
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty else {
+            return ([], nil, [], [], [], [])
+        }
+        let found = layout(for: text, in: rect)
+        guard let laid = found.glyphRuns else { return nil }
+        let hasRuns = !text.runs.isEmpty
+        let hasGradients = text.gradient != nil || (hasRuns && text.runs.contains(where: { $0.gradient != nil }))
+        let gradients = hasGradients ? found.layout.gradientFills(of: found.lines) : []
+        let hasInlines = hasRuns && text.runs.contains(where: { $0.image != nil })
+        let inlinePictures = hasInlines ? found.layout.inlinePictures(of: found.lines) : []
+        let hasUnderlines = text.isUnderlined || (hasRuns && text.runs.contains(where: { $0.isUnderlined == true }))
+        let hasDecorations = hasUnderlines || text.isStrikethrough
+            || (hasRuns && text.runs.contains(where: { $0.background != nil || $0.isStrikethrough == true }))
+        guard hasDecorations else {
+            return (laid.runs, laid.cut, gradients, inlinePictures, [], [])
+        }
+        let scale = hypot(matrix.a, matrix.b)
+        let strips = found.layout.strips(of: found.lines, color: found.color, scale: scale)
+        guard hasUnderlines else {
+            return (laid.runs, laid.cut, gradients, inlinePictures, strips, [])
+        }
+        guard matrix.b == 0, matrix.c == 0, matrix.a > 0, matrix.d > 0 else { return nil }
+        var underlines: [(line: Int, gradient: Int, image: CGImage, place: RenderRect)] = []
+        for (number, shown) in found.lines.enumerated() {
+            let passes = found.layout.underlineGradients(in: shown.line)
+            guard !passes.isEmpty else { continue }
+            let x = matrix.a * (rect.x + shown.origin.x) + matrix.tx, y = matrix.d * (rect.y + shown.origin.y) + matrix.ty
+            let phase = (x: x - x.rounded(.down), y: y - y.rounded(.down))
+            let left = (x.rounded(.down) - 2 - matrix.tx) / matrix.a, top = (y.rounded(.down) - 2 - matrix.ty) / matrix.d
+            for gradient in passes {
+                let key = CachedTextLayout.UnderlineKey(line: number, gradient: gradient, scale: Int((scale * 100).rounded()),
+                                                        x: Int((phase.x * 16).rounded()), y: Int((phase.y * 16).rounded()))
+                let image: CGImage
+                if let kept = found.underlines[key] {
+                    guard let kept else { continue }
+                    image = kept
+                } else {
+                    guard let alone = found.layout.underlines(of: found.lines, line: number, color: found.color, gradient: gradient),
+                          let picture = Self.picture(of: alone, width: CTLineGetTypographicBounds(shown.line, nil, nil, nil),
+                                                     below: shown.bottom - shown.origin.y, scale: scale,
+                                                     phase: (Double(key.x) / 16, Double(key.y) / 16)) else { return nil }
+                    found.underlines[key] = picture
+                    image = picture
+                }
+                underlines.append((number, gradient, image, RenderRect(x: left, y: top, width: Double(image.width) / scale,
+                                                                       height: Double(image.height) / scale)))
+            }
+        }
+        return (laid.runs, laid.cut, gradients, inlinePictures, strips, underlines)
     }
 
     /// `line` drawn in a bitmap at `scale`, standing on a baseline 2 pixels and `phase.y` of one from its top, and starting
