@@ -24,9 +24,63 @@ import Foundation
     var textExtentProvider: RenderTextExtent { WindowsTextLayout.extent(of:in:) }
 
     func drawText(_ text: RenderText, in rect: RenderRect, core: SkiaRendererCore) -> Bool {
-        // Phase 2 will connect DirectWrite / AtomicCoreText glyphs directly.
-        core.lastApartReason = "text(windows apart)"
-        return false
+        guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return true }
+        // Text with gradients falls back to Direct2D apart for now.
+        if text.gradient != nil || text.runs.contains(where: { $0.gradient != nil }) {
+            core.lastApartReason = "text(windows gradient)"
+            return false
+        }
+        let layout = WindowsTextLayout.placed(text, width: rect.width, height: rect.height)
+        // If any inline image is a system symbol (which still draws apart on Windows), fall back before drawing anything.
+        if layout.images.contains(where: {
+            if case .systemSymbol = $0.image.source { return true }
+            return false
+        }) {
+            core.lastApartReason = "text(windows inline symbol)"
+            return false
+        }
+        let a = core.alpha.last ?? 1
+        var colorRuns: [skb_text_color_run] = []
+        for run in text.runs {
+            let start = min(max(0, run.location), layout.native.length)
+            let length = min(max(0, run.length), layout.native.length - start)
+            guard length > 0 else { continue }
+            if let bg = run.background {
+                for area in layout.native.areas(from: start, length: length) {
+                    skb_rect(context, Float(rect.x + area.x), Float(rect.y + area.y),
+                             Float(area.width), Float(area.height),
+                             Float(bg.red), Float(bg.green), Float(bg.blue), Float(bg.alpha * a))
+                }
+            }
+            if let color = run.color {
+                colorRuns.append(skb_text_color_run(
+                    location: UInt32(start), length: UInt32(length),
+                    r: Float(color.red), g: Float(color.green), b: Float(color.blue), a: Float(color.alpha * a)
+                ))
+            }
+        }
+        let c = text.color
+        let drawn: Int32 = colorRuns.withUnsafeBufferPointer { buf in
+            skb_draw_dwrite_layout(
+                context, layout.native.native, Float(rect.x), Float(rect.y),
+                Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a),
+                buf.baseAddress, Int32(buf.count)
+            )
+        }
+        guard drawn != 0 else {
+            core.lastApartReason = "text(dwrite draw failed)"
+            return false
+        }
+        for image in layout.images {
+            guard let area = layout.native.areas(from: image.location, length: 1).first else { continue }
+            var line = 0
+            while line < layout.lineCount - 1, area.y >= layout.metrics.pitch * Double(line + 1) - 0.5 { line += 1 }
+            let base = rect.y + layout.baseline(of: line)
+            let place = RenderRect(x: rect.x + area.x, y: base - image.size.y + image.drop,
+                                   width: image.size.x, height: image.size.y)
+            _ = core.run(.image(image.image, in: place))
+        }
+        return true
     }
 
     func drawControl(_ control: RenderControl, in rect: RenderRect, core: SkiaRendererCore) -> Bool {

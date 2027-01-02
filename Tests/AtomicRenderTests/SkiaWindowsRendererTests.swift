@@ -411,15 +411,106 @@ struct SkiaWindowsRendererTests {
     }
 
     @Test(.enabled(if: SkiaWindowsRenderer.isBuiltIn))
-    func textAndControlFallBackApartAndMatchDirect2D() throws {
+    func directWriteTextMatchesDirect2D() throws {
+        var boldItalic = RenderText("Regular Bold Italic Color", fontSize: 15, color: .black)
+        var boldRun = RenderTextRun(location: 8, length: 4)
+        boldRun.weight = 700
+        var italicRun = RenderTextRun(location: 13, length: 6)
+        italicRun.isItalic = true
+        var colorRun = RenderTextRun(location: 20, length: 5)
+        colorRun.color = RenderColor(red: 0.1, green: 0.35, blue: 0.85)
+        colorRun.background = RenderColor(red: 0.95, green: 0.92, blue: 0.6)
+        boldItalic.runs = [boldRun, italicRun, colorRun]
+
+        let multiline = RenderText("First line of wrapped DirectWrite text that spans multiple lines cleanly.",
+                                   fontSize: 14, color: .init(red: 0.15, green: 0.15, blue: 0.2), alignment: .center)
+
+        var truncatedTail = RenderText("A very long line of text that must truncate with an ellipsis at the tail",
+                                       fontSize: 14, color: .black)
+        truncatedTail.lineLimit = 1
+        truncatedTail.truncation = .tail
+
+        var truncatedMiddle = RenderText("Middle truncation keeps both start and end visible",
+                                         fontSize: 14, color: .black)
+        truncatedMiddle.lineLimit = 1
+        truncatedMiddle.truncation = .middle
+
+        var truncatedHead = RenderText("Head truncation keeps the trailing part visible",
+                                       fontSize: 14, color: .black)
+        truncatedHead.lineLimit = 1
+        truncatedHead.truncation = .head
+
+        var decorated = RenderText("Underlined and Struck text", fontSize: 15, isBold: true, color: .init(red: 0.2, green: 0.1, blue: 0.4))
+        decorated.isUnderlined = true
+        decorated.isStrikethrough = true
+
+        // Inline bitmap image inside text (U+FFFC object replacement character).
+        var iconRGBA = [UInt8](repeating: 0, count: 12 * 12 * 4)
+        for i in stride(from: 0, to: iconRGBA.count, by: 4) {
+            iconRGBA[i] = 30; iconRGBA[i + 1] = 140; iconRGBA[i + 2] = 240; iconRGBA[i + 3] = 255
+        }
+        let iconImg = try #require(D2DImage(pixels: iconRGBA, width: 12, height: 12))
+        var inlineText = RenderText("Hi \u{FFFC} Skia!", fontSize: 15, color: .black)
+        var imgRun = RenderTextRun(location: 3, length: 1)
+        imgRun.image = RenderTextRun.Image(source: .bitmap(RenderBitmap(native: iconImg)), width: 12, height: 12)
+        inlineText.runs = [imgRun]
+
+        let darkText = RenderText("Dark mode light text", fontSize: 15, isBold: false,
+                                  color: RenderColor(red: 0.92, green: 0.94, blue: 0.98))
+
+        let cases: [(String, RenderColor, RenderText, Int, Int)] = [
+            ("regularBoldItalicColor", .white, boldItalic, 240, 36),
+            ("multilineCenter", .white, multiline, 180, 80),
+            ("truncatedTail", .white, truncatedTail, 150, 30),
+            ("truncatedMiddle", .white, truncatedMiddle, 150, 30),
+            ("truncatedHead", .white, truncatedHead, 150, 30),
+            ("underlinedAndStrikethrough", .white, decorated, 220, 36),
+            ("inlineBitmapImage", .white, inlineText, 160, 36),
+            ("darkModeLightText", RenderColor(red: 0.12, green: 0.12, blue: 0.15), darkText, 200, 36),
+        ]
+        for (name, bg, text, w, h) in cases {
+            let list = RenderDisplayList(commands: [
+                .fill(.rect(.init(x: 0, y: 0, width: Double(w), height: Double(h))), paint: .color(bg)),
+                .text(text, in: .init(x: 6, y: 6, width: Double(w - 12), height: Double(h - 12))),
+            ])
+            for scale in [1.0, 2.0] {
+                let r = try compare(list, width: w, height: h, scale: scale, expectZeroApart: true)
+                #expect(r.mean < 2.0 && r.far < 0.01, "\(name) scale \(scale): mean=\(r.mean), far=\(r.far)")
+            }
+        }
+
+        // Transformed + semi-transparent decorated text.
+        let angle = 0.08
+        let rot = RenderTransform(a: cos(angle), b: sin(angle), c: -sin(angle), d: cos(angle), tx: 14, ty: 8)
+        let transformedList = RenderDisplayList(commands: [
+            .fill(.rect(.init(x: 0, y: 0, width: 220, height: 64)), paint: .color(.white)),
+            .save,
+            .transform(rot),
+            .opacity(0.65),
+            .text(decorated, in: .init(x: 0, y: 0, width: 200, height: 32)),
+            .restore,
+        ])
+        for scale in [1.0, 2.0] {
+            let r = try compare(transformedList, width: 220, height: 64, scale: scale, expectZeroApart: true)
+            #expect(r.mean < 2.0 && r.far < 0.01, "transformedSemiTransparent scale \(scale): mean=\(r.mean), far=\(r.far)")
+        }
+    }
+
+    @Test(.enabled(if: SkiaWindowsRenderer.isBuiltIn))
+    func controlAndGradientTextFallBackApartAndMatchDirect2D() throws {
+        var gradText = RenderText("Gradient Text", fontSize: 16, isBold: true, color: .black)
+        gradText.gradient = RenderTextGradient(.linearGradient(
+            stops: [.init(color: red, location: 0), .init(color: blue, location: 1)],
+            start: .init(x: 0, y: 0), end: .init(x: 1, y: 0)
+        ))
         let list = RenderDisplayList(commands: [
             .fill(.rect(.init(x: 0, y: 0, width: 180, height: 80)), paint: .color(.white)),
-            .text(RenderText("Hello Skia", fontSize: 16, color: .black), in: .init(x: 8, y: 8, width: 164, height: 24)),
+            .text(gradText, in: .init(x: 8, y: 8, width: 164, height: 24)),
             .control(RenderControl(.pushButton), in: .init(x: 8, y: 40, width: 100, height: 26)),
         ])
         for scale in [1.0, 2.0] {
             let r = try compare(list, width: 180, height: 80, scale: scale, expectZeroApart: false)
-            #expect(r.renderer.drawnApart >= 1, "text and control should fall back via drawApart in Phase 1")
+            #expect(r.renderer.drawnApart >= 1, "gradient text and control should fall back via drawApart")
             #expect(r.mean < 2.0 && r.far < 0.01, "scale \(scale): mean=\(r.mean), far=\(r.far)")
         }
     }
