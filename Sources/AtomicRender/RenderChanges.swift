@@ -564,7 +564,7 @@ private extension RenderProjection {
     }
 }
 
-private extension RenderTransform {
+extension RenderTransform {
     /// How much longer it makes things, at most.
     var scale: Double { max((a * a + b * b).squareRoot(), (c * c + d * d).squareRoot()) }
 

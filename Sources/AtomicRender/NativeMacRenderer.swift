@@ -429,7 +429,7 @@ import ImageIO
     }
 
     /// Where `text` draws when it is set in `rect`: its letters may go past it.
-    private func extent(of text: RenderText, in rect: RenderRect) -> RenderRect {
+    func extent(of text: RenderText, in rect: RenderRect) -> RenderRect {
         guard rect.width > 0, rect.height > 0, !text.string.isEmpty else { return rect }
         let ink = layout(for: text, in: rect).ink
         guard !ink.isNull, !ink.isInfinite else { return rect }

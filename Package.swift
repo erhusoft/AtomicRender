@@ -6,7 +6,9 @@ import PackageDescription
 #if os(Windows)
 let platformPackages: [Package.Dependency] = [.package(path: "../AtomicGraphics"), .package(path: "../AtomicText")]
 let platformDependencies: [Target.Dependency] = [
-    .product(name: "AtomicGraphics", package: "AtomicGraphics"), .product(name: "AtomicText", package: "AtomicText"),
+    .product(name: "AtomicGraphics", package: "AtomicGraphics"),
+    .product(name: "AtomicText", package: "AtomicText"),
+    .product(name: "CSkia", package: "AtomicGraphics"),
 ]
 #else
 let platformPackages: [Package.Dependency] = [.package(path: "../AtomicGraphics")]
