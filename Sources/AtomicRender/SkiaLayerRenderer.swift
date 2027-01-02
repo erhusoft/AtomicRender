@@ -40,8 +40,22 @@ import QuartzCore
         return SkiaLayerRenderer(gpu: gpu, drawingApart: drawingApart)
     }
 
+    private final class SkiaMetalLayer: CAMetalLayer {
+        var snapshot: (() -> CGImage?)?
+        override func render(in ctx: CGContext) {
+            guard let image = snapshot?() else { return }
+            ctx.saveGState()
+            if ctx.ctm.d < 0 {
+                ctx.translateBy(x: 0, y: bounds.height)
+                ctx.scaleBy(x: 1, y: -1)
+            }
+            ctx.draw(image, in: bounds)
+            ctx.restoreGState()
+        }
+    }
+
     /// The layer it draws in, to be put where the content of the window goes.
-    public let layer = CAMetalLayer()
+    public let layer: CAMetalLayer = SkiaMetalLayer()
     private let context: OpaquePointer
     private let shaders: ShaderRunner?
     private let drawingApart: () -> NativeMacRenderer
@@ -159,6 +173,21 @@ import QuartzCore
         layer.anchorPoint = .zero
         layer.zPosition = -1
         layer.actions = ["bounds": NSNull(), "position": NSNull(), "frame": NSNull(), "contents": NSNull(), "hidden": NSNull()]
+        (layer as? SkiaMetalLayer)?.snapshot = { [weak self] in self?.snapshotBack() }
+    }
+
+    private func snapshotBack() -> CGImage? {
+        let width = Int(backSize.width), height = Int(backSize.height)
+        guard back != 0, width > 0, height > 0 else { return nil }
+        let rowBytes = width * 4
+        var data = Data(count: rowBytes * height)
+        let ok = data.withUnsafeMutableBytes { ptr in
+            skb_back_read(context, back, ptr.baseAddress, rowBytes)
+        }
+        guard ok != 0, let provider = CGDataProvider(data: data as CFData) else { return nil }
+        return CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: rowBytes,
+                       space: drawingSpace, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.premultipliedLast.rawValue),
+                       provider: provider, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
     }
 
     isolated deinit {
