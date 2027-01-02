@@ -413,9 +413,8 @@ import QuartzCore
             return bounds
         case let .beginFilter(filter, bounds):
             switch filter {
-            case .alphaThreshold: return bounds
+            case .alphaThreshold, .color, .distortion, .layer: return bounds
             case let .shadow(_, blend, options): return !options.contains(.inverted) && skia(blend) != nil ? bounds : nil
-            case .color, .distortion, .layer: return nil
             }
         default:
             return nil
@@ -858,19 +857,19 @@ import QuartzCore
                 guard shaders != nil,
                       skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
                                           spread, 1) != 0 else { return false }
-                effects.append(OpenEffect(kind: .shader(shader, use: .color, bounds: bounds, reach: RenderPoint(x: 0, y: 0)), cache: nil))
+                effects.append(OpenEffect(kind: .shader(shader, use: .color, bounds: bounds, reach: RenderPoint(x: 0, y: 0)), cache: nextCache))
                 open()
             case let .distortion(shader, reach):
                 guard shaders != nil,
                       skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
                                           spread, 1) != 0 else { return false }
-                effects.append(OpenEffect(kind: .shader(shader, use: .distortion, bounds: bounds, reach: reach), cache: nil))
+                effects.append(OpenEffect(kind: .shader(shader, use: .distortion, bounds: bounds, reach: reach), cache: nextCache))
                 open()
             case let .layer(shader, reach):
                 guard shaders != nil,
                       skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
                                           spread, 1) != 0 else { return false }
-                effects.append(OpenEffect(kind: .shader(shader, use: .layer, bounds: bounds, reach: reach), cache: nil))
+                effects.append(OpenEffect(kind: .shader(shader, use: .layer, bounds: bounds, reach: reach), cache: nextCache))
                 open()
             }
         case .endBlur, .endColorMatrix, .endMask, .endProjection, .endFilter:
@@ -943,10 +942,15 @@ import QuartzCore
                 }
                 let rx = abs(reach.x), ry = abs(reach.y)
                 let ptr = result.map { Unmanaged.passUnretained($0).toOpaque() }
-                skb_offscreen_end_mtl(context, ptr, space, use == .color ? 1 : 0,
-                                      Float(bounds.x - rx), Float(bounds.y - ry), Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
-                                      outerAlpha, mode)
-                keptID = 0
+                keptID = opened.cache != nil
+                    ? skb_offscreen_end_mtl_keep(context, ptr, space, use == .color ? 1 : 0,
+                                                 Float(bounds.x - rx), Float(bounds.y - ry),
+                                                 Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
+                                                 outerAlpha, mode, &outX, &outY, &outW, &outH)
+                    : { skb_offscreen_end_mtl(context, ptr, space, use == .color ? 1 : 0,
+                                              Float(bounds.x - rx), Float(bounds.y - ry),
+                                              Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
+                                              outerAlpha, mode); return 0 }()
             }
             if keptID != 0, let cache = opened.cache {
                 cachedEffects[cache.bucket, default: []].append(

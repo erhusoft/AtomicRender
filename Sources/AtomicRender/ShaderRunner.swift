@@ -66,14 +66,21 @@ import Metal
             0.5 / wide, 0.5 / high, 1 - 0.5 / wide, 1 - 0.5 / high, shader.opacity, 0,
         ]
         let uniforms = numbers.map { Float($0) }
-        guard let data = arguments.bytes.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
-              let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return nil }
+        guard let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return nil }
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(result, index: 0)
         encoder.setTexture(source, index: 1)
         for (index, texture) in arguments.textures.enumerated() { encoder.setTexture(texture, index: index + 2) }
         encoder.setBytes(uniforms, length: uniforms.count * MemoryLayout<Float>.stride, index: 0)
-        encoder.setBuffer(data, offset: 0, index: 1)
+        if arguments.bytes.count <= 4096 {
+            arguments.bytes.withUnsafeBytes { encoder.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+        } else {
+            guard let data = arguments.bytes.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }) else {
+                encoder.endEncoding()
+                return nil
+            }
+            encoder.setBuffer(data, offset: 0, index: 1)
+        }
         let across = pipeline.threadExecutionWidth, down = max(1, pipeline.maxTotalThreadsPerThreadgroup / across)
         encoder.dispatchThreadgroups(MTLSize(width: (width + across - 1) / across, height: (height + down - 1) / down, depth: 1),
                                      threadsPerThreadgroup: MTLSize(width: across, height: down, depth: 1))
