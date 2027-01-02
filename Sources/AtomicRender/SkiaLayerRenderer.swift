@@ -492,8 +492,8 @@ import QuartzCore
         case .text:
             // The text that has more than letters is seen once it is laid out.
             return true
-        case .image:
-            // All of them; what it is given to draw for symbols and named images, or symbols turned, is drawn apart.
+        case .image, .control:
+            // All of them; what it is given to draw for symbols and named images, or controls too large to cache, is drawn apart.
             return true
         case .save, .restore, .transform, .clip, .clipAliased, .opacity, .endLayer:
             return true
@@ -862,6 +862,16 @@ import QuartzCore
                 draw(part.source, RenderRect(x: place.x + part.area.minX, y: place.y + part.area.minY,
                                              width: part.area.width, height: part.area.height), tile: part.tile)
             }
+        case let .control(control, rect):
+            guard rect.width > 0, rect.height > 0 else { return true }
+            guard let (native, place, isExact) = typesetter.controlPicture(of: control, in: rect, matrix: matrix),
+                  let texture = texture(of: native) else {
+                lastApartReason = Self.apartReason(of: command)
+                return false
+            }
+            skb_image_draw_part(context, texture, 0, 0, 0, 0,
+                                Float(place.x), Float(place.y), Float(place.width), Float(place.height),
+                                Float(a), isExact ? 0 : 2, 1, 0, 0, 0, -1, 0, 0)
         case .save:
             skb_save(context)
             alpha.append(a)

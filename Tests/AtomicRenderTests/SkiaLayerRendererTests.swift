@@ -66,14 +66,15 @@ struct SkiaLayerRendererTests {
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
     func whatSkiaDoesNotDrawIsDrawnByCoreGraphicsInItsPlace() throws {
+        // Controls wider than the bitmap cache limit (> 600 pt) fall back to CoreGraphics apart.
         let list = RenderDisplayList(commands: [
-            .fill(.rect(.init(x: 0, y: 0, width: 100, height: 64)), paint: .color(.init(red: 1, green: 1, blue: 1))),
-            .control(RenderControl(.pushButton), in: .init(x: 16, y: 18, width: 68, height: 24)),
+            .fill(.rect(.init(x: 0, y: 0, width: 640, height: 64)), paint: .color(.init(red: 1, green: 1, blue: 1))),
+            .control(RenderControl(.pushButton), in: .init(x: 10, y: 18, width: 620, height: 24)),
         ])
-        let (native, skia) = try pixels(list, width: 100, height: 64, scale: 2)
+        let (native, skia) = try pixels(list, width: 640, height: 64, scale: 1)
         let apart = difference(native, skia)
         let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
-        _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: 100, height: 64), scale: 2)
+        _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: 640, height: 64), scale: 1)
         #expect(renderer.drawnApart == 1 && renderer.apartBreakdown["control(pushButton)"] == 1 && apart.mean < 1 && apart.far == 0,
                 "\(apart), breakdown: \(renderer.apartBreakdown)")
     }
@@ -1203,6 +1204,77 @@ struct SkiaLayerRendererTests {
             let apart = difference(drawn, skia)
             #expect(apart.mean < limit, "\(name): \(apart)")
         }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func nativeControlsMatchCoreGraphicsWithoutDrawingApart() throws {
+        let cases: [(String, [RenderCommand])] = [
+            ("pushButton light active", [.control(RenderControl(.pushButton, isProminent: true, isDark: false, isActive: true),
+                                                  in: RenderRect(x: 16, y: 18, width: 84, height: 22))]),
+            ("pushButton dark inactive", [.control(RenderControl(.pushButton, isOn: true, isDark: true, isActive: false),
+                                                   in: RenderRect(x: 16, y: 18, width: 84, height: 22))]),
+            ("checkbox on light", [.control(RenderControl(.checkbox, isOn: true, isDark: false, isActive: true),
+                                            in: RenderRect(x: 20, y: 20, width: 16, height: 16))]),
+            ("checkbox off dark", [.control(RenderControl(.checkbox, isOn: false, isDark: true, isActive: false),
+                                            in: RenderRect(x: 20, y: 20, width: 16, height: 16))]),
+            ("slider light", [.control(RenderControl(.slider, isDark: false, isActive: true, value: 0.65),
+                                       in: RenderRect(x: 12, y: 20, width: 110, height: 20))]),
+            ("slider dark", [.control(RenderControl(.slider, isDark: true, isActive: true, value: 0.25),
+                                      in: RenderRect(x: 12, y: 20, width: 110, height: 20))]),
+            ("switch on", [.control(RenderControl(.switch, isOn: true, isDark: false, isActive: true),
+                                    in: RenderRect(x: 20, y: 18, width: 38, height: 22))]),
+            ("segmented dark", [.control(RenderControl(.segmentedPicker, isDark: true, isActive: true, segments: 3, selectedSegment: 1),
+                                         in: RenderRect(x: 12, y: 18, width: 120, height: 22))]),
+            ("rotated button", [.save,
+                                .transform(RenderTransform(a: cos(0.2), b: sin(0.2), c: -sin(0.2), d: cos(0.2), tx: 16, ty: 10)),
+                                .control(RenderControl(.pushButton, isProminent: true), in: RenderRect(x: 10, y: 10, width: 80, height: 22)),
+                                .restore]),
+        ]
+        for scale in [1.0, 2.0] {
+            for (name, commands) in cases {
+                let isDark = name.contains("dark")
+                let bg = isDark ? RenderColor(red: 0.14, green: 0.14, blue: 0.16, alpha: 1)
+                                : RenderColor(red: 0.94, green: 0.94, blue: 0.95, alpha: 1)
+                let list = RenderDisplayList(commands: [.fill(.rect(RenderRect(x: 0, y: 0, width: 150, height: 60)), paint: .color(bg))] + commands)
+                let (drawn, skia) = try pixels(list, width: 150, height: 60, scale: scale)
+                let diff = difference(drawn, skia)
+                #expect(diff.mean < 2, "\(name) at \(scale)x: \(diff)")
+                #expect(diff.far < 0.01, "\(name) at \(scale)x: \(diff)")
+                // Verify drawnApart == 0 explicitly and not blank.
+                let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer(shadowOffsetYSign: -1) })
+                _ = try #require(renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0),
+                                                        frame: CGRect(x: 0, y: 0, width: 150, height: 60),
+                                                        scale: scale))
+                #expect(renderer.drawnApart == 0, "\(name) at \(scale)x drew apart: \(renderer.apartBreakdown)")
+                let (blank, _) = try pixels(RenderDisplayList(commands: [.fill(.rect(RenderRect(x: 0, y: 0, width: 150, height: 60)), paint: .color(bg))]),
+                                            width: 150, height: 60, scale: scale)
+                #expect(difference(blank, skia).mean > 0.5, "\(name) at \(scale)x looks blank")
+            }
+        }
+        // Reuse invalidation: changing state, size, appearance, active, or scale on the same renderer must redraw different pixels.
+        let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer(shadowOffsetYSign: -1) })
+        func snap(_ control: RenderControl, rect: RenderRect = RenderRect(x: 16, y: 18, width: 84, height: 22), scale: Double = 2) throws -> [UInt8] {
+            let list = RenderDisplayList(commands: [
+                .fill(.rect(RenderRect(x: 0, y: 0, width: 150, height: 60)), paint: .color(RenderColor(red: 0.94, green: 0.94, blue: 0.95, alpha: 1))),
+                .control(control, in: rect),
+            ])
+            let px = try #require(renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0),
+                                                         frame: CGRect(x: 0, y: 0, width: 150, height: 60), scale: scale)).pixels
+            #expect(renderer.drawnApart == 0)
+            return px
+        }
+        let base = try snap(RenderControl(.pushButton, isOn: true, isProminent: true, isDark: false, isActive: true))
+        let inactive = try snap(RenderControl(.pushButton, isOn: true, isProminent: true, isDark: false, isActive: false))
+        let dark = try snap(RenderControl(.pushButton, isOn: true, isProminent: true, isDark: true, isActive: true))
+        let wider = try snap(RenderControl(.pushButton, isOn: true, isProminent: true, isDark: false, isActive: true),
+                             rect: RenderRect(x: 16, y: 18, width: 112, height: 22))
+        let pressed = try snap(RenderControl(.pushButton, isOn: true, isPressed: true, isProminent: true, isDark: false, isActive: true))
+        let scale1 = try snap(RenderControl(.pushButton, isOn: true, isProminent: true, isDark: false, isActive: true), scale: 1)
+        #expect(difference(base, inactive).mean > 0.5, "active -> inactive did not update")
+        #expect(difference(base, dark).mean > 0.5, "light -> dark did not update")
+        #expect(difference(base, wider).mean > 0.5, "width change did not update")
+        #expect(difference(base, pressed).mean > 0.5, "pressed state did not update")
+        #expect(scale1.count == 150 * 60 * 4 && base.count == 300 * 120 * 4)
     }
 }
 #endif

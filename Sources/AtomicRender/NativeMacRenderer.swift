@@ -874,6 +874,7 @@ import ImageIO
         let width: Int
         let height: Int
         let scale: Int
+        let accent: UInt32
     }
 
     private struct CachedControlBitmap {
@@ -884,10 +885,73 @@ import ImageIO
 
     private static let controlBitmapCache = DrawingCache<ControlBitmapKey, CachedControlBitmap>(limit: 32 << 20)
 
+    /// Packs the system accent color (in sRGB under the control's appearance) so cache entries invalidate if it changes.
+    private static func systemAccentKey(isDark: Bool) -> UInt32 {
+        let appearance = NSAppearance(named: isDark ? .darkAqua : .aqua) ?? NSAppearance.currentDrawing()
+        var packed: UInt32 = 0
+        appearance.performAsCurrentDrawingAppearance {
+            if let srgb = NSColor.controlAccentColor.usingColorSpace(.sRGB) {
+                let r = UInt32(max(0, min(255, Int((srgb.redComponent * 255).rounded()))))
+                let g = UInt32(max(0, min(255, Int((srgb.greenComponent * 255).rounded()))))
+                let b = UInt32(max(0, min(255, Int((srgb.blueComponent * 255).rounded()))))
+                let a = UInt32(max(0, min(255, Int((srgb.alphaComponent * 255).rounded()))))
+                packed = (r << 24) | (g << 16) | (b << 8) | a
+            }
+        }
+        return packed
+    }
+
     /// Whether what a control draws in `rect` is kept as an image. Rasterizing offscreen also keeps AppKit's
     /// CoreUI bezels from distorting when drawn inside a rotated `CGContext` (e.g. `rotationEffect`).
     private static func isKept(_ rect: RenderRect, in context: CGContext) -> Bool {
         rect.width > 0 && rect.height > 0 && rect.width <= 600 && rect.height <= 200
+    }
+
+    /// Returns the cached AppKit rasterization of `control` for `rect` under `matrix`, along with where it goes in
+    /// local coordinates and whether it lands 1:1 on device pixels.
+    func controlPicture(of control: RenderControl, in rect: RenderRect, matrix: CGAffineTransform)
+        -> (image: CGImage, place: RenderRect, isExact: Bool)? {
+        guard rect.width > 0, rect.height > 0, rect.width <= 600, rect.height <= 200 else { return nil }
+        let rawScale = hypot(Double(matrix.a), Double(matrix.b))
+        let scale = rawScale <= 1.05 ? 1.0 : 2.0
+        guard let cached = cachedControlBitmap(control, in: rect, scale: scale) else { return nil }
+        let place = RenderRect(x: rect.x + cached.place.minX, y: rect.y + cached.place.minY,
+                               width: cached.place.width, height: cached.place.height)
+        let isExact = matrix.b == 0 && matrix.c == 0
+            && abs(Double(matrix.a) - scale) < 0.001 && abs(Double(matrix.d) - scale) < 0.001
+            && abs((place.x * Double(matrix.a) + Double(matrix.tx)) - (place.x * Double(matrix.a) + Double(matrix.tx)).rounded()) < 0.001
+            && abs((place.y * Double(matrix.d) + Double(matrix.ty)) - (place.y * Double(matrix.d) + Double(matrix.ty)).rounded()) < 0.001
+        return (cached.image, place, isExact)
+    }
+
+    private func cachedControlBitmap(_ control: RenderControl, in rect: RenderRect, scale: Double) -> CachedControlBitmap? {
+        let key = ControlBitmapKey(
+            control: control,
+            width: Int((rect.width * 4).rounded()),
+            height: Int((rect.height * 4).rounded()),
+            scale: Int((scale * 100).rounded()),
+            accent: control.tint == nil ? Self.systemAccentKey(isDark: control.isDark) : 0
+        )
+        if let hit = Self.controlBitmapCache[key] { return hit }
+        let margin = RenderControl.reach
+        let totalW = rect.width + margin * 2
+        let totalH = rect.height + margin * 2
+        let pixelW = max(1, Int(ceil(totalW * scale)))
+        let pixelH = max(1, Int(ceil(totalH * scale)))
+        guard let offscreen = CGContext(
+            data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8, bytesPerRow: 0,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        offscreen.translateBy(x: 0, y: CGFloat(pixelH))
+        offscreen.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
+        drawControlDirect(control, in: RenderRect(x: margin, y: margin, width: rect.width, height: rect.height), context: offscreen)
+        guard let (image, place) = offscreen.drawnPart() else { return nil }
+        let entry = CachedControlBitmap(image: image, place: CGRect(
+            x: place.minX / scale - margin, y: place.minY / scale - margin,
+            width: place.width / scale, height: place.height / scale))
+        Self.controlBitmapCache.keep(entry, for: key, cost: image.byteCount)
+        return entry
     }
 
     /// Draws `control` with AppKit's own cells and controls, caching the rasterized bitmap by state and size
@@ -899,51 +963,13 @@ import ImageIO
         // button bezels (stretching height and shrinking width). Rasterize at integer 1x or 2x and let CG scale it.
         let rawScale = hypot(Double(ctm.a), Double(ctm.b))
         let scale = rawScale <= 1.05 ? 1.0 : 2.0
-        if Self.isKept(rect, in: context) {
-            let key = ControlBitmapKey(
-                control: control,
-                width: Int((rect.width * 4).rounded()),
-                height: Int((rect.height * 4).rounded()),
-                scale: Int((scale * 100).rounded())
-            )
-            let margin = RenderControl.reach
-            let cached: CachedControlBitmap?
-            if let hit = Self.controlBitmapCache[key] {
-                cached = hit
-            } else {
-                let totalW = rect.width + margin * 2
-                let totalH = rect.height + margin * 2
-                let pixelW = max(1, Int(ceil(totalW * scale)))
-                let pixelH = max(1, Int(ceil(totalH * scale)))
-                if let offscreen = CGContext(
-                    data: nil, width: pixelW, height: pixelH, bitsPerComponent: 8, bytesPerRow: 0,
-                    space: CGColorSpaceCreateDeviceRGB(),
-                    bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-                ) {
-                    offscreen.translateBy(x: 0, y: CGFloat(pixelH))
-                    offscreen.scaleBy(x: CGFloat(scale), y: -CGFloat(scale))
-                    drawControlDirect(control, in: RenderRect(x: margin, y: margin, width: rect.width, height: rect.height), context: offscreen)
-                    if let (image, place) = offscreen.drawnPart() {
-                        let entry = CachedControlBitmap(image: image, place: CGRect(
-                            x: place.minX / scale - margin, y: place.minY / scale - margin,
-                            width: place.width / scale, height: place.height / scale))
-                        Self.controlBitmapCache.keep(entry, for: key, cost: image.byteCount)
-                        cached = entry
-                    } else {
-                        cached = nil
-                    }
-                } else {
-                    cached = nil
-                }
-            }
-            if let cached {
-                context.saveGState()
-                context.translateBy(x: rect.x + cached.place.minX, y: rect.y + cached.place.maxY)
-                context.scaleBy(x: 1, y: -1)
-                context.draw(cached.image, in: CGRect(origin: .zero, size: cached.place.size))
-                context.restoreGState()
-                return
-            }
+        if Self.isKept(rect, in: context), let cached = cachedControlBitmap(control, in: rect, scale: scale) {
+            context.saveGState()
+            context.translateBy(x: rect.x + cached.place.minX, y: rect.y + cached.place.maxY)
+            context.scaleBy(x: 1, y: -1)
+            context.draw(cached.image, in: CGRect(origin: .zero, size: cached.place.size))
+            context.restoreGState()
+            return
         }
 
         drawControlDirect(control, in: rect, context: context)
