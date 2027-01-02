@@ -72,7 +72,7 @@ import QuartzCore
         case colorMatrix([Float])
         case projection(RenderProjection, origin: RenderPoint)
         case threshold(low: Float, high: Float, color: RenderColor)
-        case shadow(dx: Float, dy: Float, sigma: Float, color: RenderColor, blend: Int32, options: Int32)
+        case shadow(dx: Float, dy: Float, sigma: Float, color: RenderColor, blend: Int32, options: Int32, opacity: Float)
         case shader(RenderShader, use: ShaderRunner.Use, bounds: RenderRect, reach: RenderPoint)
         case mask(RenderDisplayList, bounds: RenderRect)
         /// A mask of one shape, drawn as a clip, in a layer when it is not opaque as a whole.
@@ -116,6 +116,8 @@ import QuartzCore
         var frame: Int
     }
     private var effects: [OpenEffect] = []
+    /// Whether each open `.beginLayer` used an offscreen shadow surface (closed via `effects`) vs `skb_save_layer`.
+    private var layerOffscreen: [Bool] = []
     private var nextCache: PendingCache?
     private var cachedEffects: [EffectBucket: [KeptEffect]] = [:]
     /// How many times a cached effect texture was reused.
@@ -329,6 +331,7 @@ import QuartzCore
             alpha = [1]
             modes = [Self.over]
             effects = []
+            layerOffscreen = []
             skb_blend(context, Self.over)
         }
         if let areas, !areas.isEmpty {
@@ -372,6 +375,10 @@ import QuartzCore
         return isShown != 0 && reading ? (pixels, width) : nil
     }
 
+    private var isUniformAxisAligned: Bool {
+        matrix.b == 0 && matrix.c == 0 && matrix.a > 0 && matrix.d > 0 && abs(matrix.a - matrix.d) < 1e-4
+    }
+
     private func draw(_ list: RenderDisplayList) {
         let commands = list.commands
         let size = layer.drawableSize
@@ -379,8 +386,42 @@ import QuartzCore
         while index < commands.count {
             // A layer goes as far as what is in it, so that it is the same whatever part of the window is drawn.
             if case let .beginLayer(opacity, shadow, nil) = commands[index] {
-                let bounded = RenderCommand.beginLayer(opacity: opacity, shadow: shadow,
-                                                       bounds: typesetter.area(ofScopeAt: index, in: list))
+                let resolvedBounds = typesetter.area(ofScopeAt: index, in: list)
+                let bounded = RenderCommand.beginLayer(opacity: opacity, shadow: shadow, bounds: resolvedBounds)
+                if opacity == 1, shadow != nil, let effectBounds = resolvedBounds, effectBounds.width > 0, effectBounds.height > 0,
+                   isUniformAxisAligned {
+                    let end = Self.endOfScope(in: commands, from: index)
+                    var sliceCommands = Array(commands[index..<end])
+                    sliceCommands[0] = bounded
+                    let bucket = EffectBucket(matrix: matrix, bounds: effectBounds, count: sliceCommands.count)
+                    if let found = cachedEffects[bucket]?.firstIndex(where: {
+                        $0.matrix.a == matrix.a && $0.matrix.b == matrix.b && $0.matrix.c == matrix.c && $0.matrix.d == matrix.d
+                            && abs((matrix.tx - $0.matrix.tx) - (matrix.tx - $0.matrix.tx).rounded()) < 0.001
+                            && abs((matrix.ty - $0.matrix.ty) - (matrix.ty - $0.matrix.ty).rounded()) < 0.001
+                            && $0.commands == sliceCommands
+                    }) {
+                        cachedEffects[bucket]![found].frame = frame
+                        let kept = cachedEffects[bucket]![found]
+                        let dx = Float((matrix.tx - kept.matrix.tx).rounded())
+                        let dy = Float((matrix.ty - kept.matrix.ty).rounded())
+                        skb_image_draw(context, kept.image, kept.x + dx, kept.y + dy, kept.width, kept.height,
+                                       Float((alpha.last ?? 1) * opacity))
+                        cachedEffectHits += 1
+                        index = end
+                        continue
+                    }
+                    nextCache = PendingCache(bucket: bucket, commands: sliceCommands, matrix: matrix)
+                    lastApartReason = nil
+                    let drawn = run(bounded)
+                    nextCache = nil
+                    if drawn {
+                        index += 1
+                        continue
+                    }
+                    drawApart(commands[index..<end], size: size, reason: lastApartReason ?? Self.apartReason(of: bounded))
+                    index = end
+                    continue
+                }
                 lastApartReason = nil
                 if run(bounded) {
                     index += 1
@@ -391,7 +432,7 @@ import QuartzCore
                 index = end
                 continue
             }
-            if let effectBounds = Self.cacheableEffectBounds(commands[index]) {
+            if let effectBounds = Self.cacheableEffectBounds(commands[index], uniformAxisAligned: isUniformAxisAligned) {
                 let end = Self.endOfScope(in: commands, from: index)
                 let slice = commands[index..<end]
                 let bucket = EffectBucket(matrix: matrix, bounds: effectBounds, count: slice.count)
@@ -405,7 +446,9 @@ import QuartzCore
                     let kept = cachedEffects[bucket]![found]
                     let dx = Float((matrix.tx - kept.matrix.tx).rounded())
                     let dy = Float((matrix.ty - kept.matrix.ty).rounded())
-                    skb_image_draw(context, kept.image, kept.x + dx, kept.y + dy, kept.width, kept.height, Float(alpha.last ?? 1))
+                    let layerOpacity: Double = if case let .beginLayer(opacity, _, _) = commands[index] { opacity } else { 1 }
+                    skb_image_draw(context, kept.image, kept.x + dx, kept.y + dy, kept.width, kept.height,
+                                   Float((alpha.last ?? 1) * layerOpacity))
                     cachedEffectHits += 1
                     index = end
                     continue
@@ -451,7 +494,8 @@ import QuartzCore
     }
 
     /// The bounds of `command` when it opens an offscreen effect whose filtered texture can be reused.
-    private nonisolated static func cacheableEffectBounds(_ command: borrowing RenderCommand) -> RenderRect? {
+    private nonisolated static func cacheableEffectBounds(_ command: borrowing RenderCommand,
+                                                          uniformAxisAligned: Bool) -> RenderRect? {
         switch command {
         case let .beginBlur(_, bounds), let .beginColorMatrix(_, bounds):
             return bounds
@@ -463,6 +507,9 @@ import QuartzCore
             case .alphaThreshold, .color, .distortion, .layer: return bounds
             case let .shadow(_, blend, options): return !options.contains(.inverted) && skia(blend) != nil ? bounds : nil
             }
+        case let .beginLayer(opacity, shadow, bounds):
+            if uniformAxisAligned, opacity == 1, shadow != nil, let bounds, bounds.width > 0, bounds.height > 0 { return bounds }
+            return nil
         default:
             return nil
         }
@@ -879,9 +926,16 @@ import QuartzCore
             alpha.append(a)
             matrices.append(matrix)
             modes.append(modes.last ?? Self.over)
-        case .restore, .endLayer:
+        case .restore:
             skb_restore(context)
             close()
+        case .endLayer:
+            if layerOffscreen.popLast() == true {
+                endOffscreenEffect()
+            } else {
+                skb_restore(context)
+                close()
+            }
         case let .blend(mode):
             guard let mode = Self.skia(mode) else { return false }
             modes[modes.count - 1] = mode
@@ -956,7 +1010,7 @@ import QuartzCore
                 let dy = Float(shadow.offset.x * matrix.b + shadow.offset.y * matrix.d)
                 let sigma = Float(max(0, shadow.blur / 2) * scale)
                 effects.append(OpenEffect(kind: .shadow(dx: dx, dy: dy, sigma: sigma, color: shadow.color, blend: mode,
-                                                        options: Int32(options.rawValue)), cache: nextCache))
+                                                        options: Int32(options.rawValue), opacity: 1), cache: nextCache))
                 open()
             case let .color(shader):
                 guard shaders != nil,
@@ -978,91 +1032,7 @@ import QuartzCore
                 open()
             }
         case .endBlur, .endColorMatrix, .endMask, .endProjection, .endFilter:
-            guard let opened = effects.popLast() else { return true }
-            let effect = opened.kind
-            if case let .shape(layered) = effect {
-                if layered { skb_restore(context) }
-                skb_restore(context)
-                close()
-                return true
-            }
-            if case let .mask(mask, bounds) = effect {
-                // What is drawn stays as much as the mask is opaque, in the coordinates of its bounds.
-                skb_mask_begin(context)
-                _ = run(.save)
-                _ = run(.transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: bounds.x, ty: bounds.y)))
-                draw(mask)
-                _ = run(.restore)
-                skb_restore(context)
-            }
-            close()
-            let mode = modes.last ?? Self.over
-            let outerAlpha = Float(alpha.last ?? 1)
-            var outX: Float = 0, outY: Float = 0, outW: Float = 0, outH: Float = 0
-            let keptID: Int32
-            switch effect {
-            case let .blur(sigma):
-                keptID = opened.cache != nil
-                    ? skb_offscreen_end_keep(context, sigma, nil, outerAlpha, mode, &outX, &outY, &outW, &outH)
-                    : { skb_offscreen_end(context, sigma, nil, outerAlpha, mode); return 0 }()
-            case let .colorMatrix(rows):
-                keptID = rows.withUnsafeBufferPointer { buffer in
-                    if opened.cache != nil {
-                        return skb_offscreen_end_keep(context, 0, buffer.baseAddress, outerAlpha, mode, &outX, &outY, &outW, &outH)
-                    }
-                    skb_offscreen_end(context, 0, buffer.baseAddress, outerAlpha, mode)
-                    return 0
-                }
-            case .mask, .shape:
-                keptID = opened.cache != nil
-                    ? skb_offscreen_end_keep(context, 0, nil, outerAlpha, mode, &outX, &outY, &outW, &outH)
-                    : { skb_offscreen_end(context, 0, nil, outerAlpha, mode); return 0 }()
-            case let .projection(p, origin):
-                let t = p.affine
-                [t.a, t.b, t.c, t.d, t.tx, t.ty].withUnsafeBufferPointer {
-                    skb_offscreen_end_projected(context, $0.baseAddress, p.xPerspective, p.yPerspective, p.depth, origin.x, origin.y,
-                                                outerAlpha, mode)
-                }
-                keptID = 0
-            case let .threshold(low, high, c):
-                keptID = opened.cache != nil
-                    ? skb_offscreen_end_threshold_keep(context, low, high, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
-                                                       outerAlpha, mode, &outX, &outY, &outW, &outH)
-                    : { skb_offscreen_end_threshold(context, low, high, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
-                                                    outerAlpha, mode); return 0 }()
-            case let .shadow(dx, dy, sigma, c, blend, options):
-                keptID = opened.cache != nil
-                    ? skb_offscreen_end_shadow_keep(context, dx, dy, sigma, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
-                                                    blend, options, outerAlpha, mode, &outX, &outY, &outW, &outH)
-                    : { skb_offscreen_end_shadow(context, dx, dy, sigma, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
-                                                 blend, options, outerAlpha, mode); return 0 }()
-            case let .shader(shader, use, bounds, reach):
-                var ox: Int32 = 0, oy: Int32 = 0, ow: Int32 = 0, oh: Int32 = 0
-                var result: (any MTLTexture)?
-                if let shaders, let raw = skb_offscreen_texture(context, &ox, &oy, &ow, &oh) {
-                    let source = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? any MTLTexture
-                    result = shaders.runOnGPU(shader, as: use, source: source, width: Int(ow), height: Int(oh),
-                                              originX: Int(ox), originY: Int(oy), transform: matrix, space: drawingSpace,
-                                              images: typesetter.image)
-                }
-                let rx = abs(reach.x), ry = abs(reach.y)
-                let ptr = result.map { Unmanaged.passUnretained($0).toOpaque() }
-                keptID = opened.cache != nil
-                    ? skb_offscreen_end_mtl_keep(context, ptr, space, use == .color ? 1 : 0,
-                                                 Float(bounds.x - rx), Float(bounds.y - ry),
-                                                 Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
-                                                 outerAlpha, mode, &outX, &outY, &outW, &outH)
-                    : { skb_offscreen_end_mtl(context, ptr, space, use == .color ? 1 : 0,
-                                              Float(bounds.x - rx), Float(bounds.y - ry),
-                                              Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
-                                              outerAlpha, mode); return 0 }()
-            }
-            if keptID != 0, let cache = opened.cache {
-                cachedEffects[cache.bucket, default: []].append(
-                    KeptEffect(commands: cache.commands, matrix: cache.matrix, image: keptID,
-                               x: outX, y: outY, width: outW, height: outH, frame: frame)
-                )
-            }
+            endOffscreenEffect()
         case let .transform(t):
             skb_concat(context, t.a, t.b, t.c, t.d, t.tx, t.ty)
             matrix = CGAffineTransform(a: t.a, b: t.b, c: t.c, d: t.d, tx: t.tx, ty: t.ty).concatenating(matrix)
@@ -1083,21 +1053,127 @@ import QuartzCore
         case let .opacity(o):
             alpha[alpha.count - 1] = a * o
         case let .beginLayer(opacity, shadow?, bounds):
+            if let cache = nextCache, let bounds, bounds.width > 0, bounds.height > 0, isUniformAxisAligned {
+                let scale = Double(matrix.a)
+                let sigma = Float(max(0, shadow.blur / 2) * scale)
+                let dx = Float(shadow.offset.x * scale)
+                let dy = Float(shadow.offset.y * scale)
+                let spread = Float(((max(0, shadow.blur) * 1.5 + max(abs(shadow.offset.x), abs(shadow.offset.y))) * scale).rounded(.up) + 2)
+                if skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
+                                       spread, 1) != 0 {
+                    effects.append(OpenEffect(kind: .shadow(dx: dx, dy: dy, sigma: sigma, color: shadow.color,
+                                                            blend: Self.over, options: 0, opacity: Float(opacity)), cache: cache))
+                    layerOffscreen.append(true)
+                    open()
+                    return true
+                }
+            }
             let (x, y, w, h) = layerBounds(bounds)
             // Its blur is a radius of CoreGraphics, twice the deviation of the Gaussian.
             skb_save_layer_shadow(context, Float(opacity), x, y, w, h, Float(shadow.offset.x), Float(shadow.offset.y),
                                   Float(shadow.blur / 2),
                                   Float(shadow.color.red), Float(shadow.color.green), Float(shadow.color.blue),
                                   Float(shadow.color.alpha))
+            layerOffscreen.append(false)
             open()
         case let .beginLayer(opacity, nil, bounds):
             let (x, y, w, h) = layerBounds(bounds)
             skb_save_layer(context, Float(opacity), x, y, w, h)
+            layerOffscreen.append(false)
             open()
         default:
             return false
         }
         return true
+    }
+
+    private func endOffscreenEffect() {
+        guard let opened = effects.popLast() else { return }
+        let effect = opened.kind
+        if case let .shape(layered) = effect {
+            if layered { skb_restore(context) }
+            skb_restore(context)
+            close()
+            return
+        }
+        if case let .mask(mask, bounds) = effect {
+            // What is drawn stays as much as the mask is opaque, in the coordinates of its bounds.
+            skb_mask_begin(context)
+            _ = run(.save)
+            _ = run(.transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: bounds.x, ty: bounds.y)))
+            draw(mask)
+            _ = run(.restore)
+            skb_restore(context)
+        }
+        close()
+        let mode = modes.last ?? Self.over
+        let outerAlpha = Float(alpha.last ?? 1)
+        var outX: Float = 0, outY: Float = 0, outW: Float = 0, outH: Float = 0
+        let keptID: Int32
+        switch effect {
+        case let .blur(sigma):
+            keptID = opened.cache != nil
+                ? skb_offscreen_end_keep(context, sigma, nil, outerAlpha, mode, &outX, &outY, &outW, &outH)
+                : { skb_offscreen_end(context, sigma, nil, outerAlpha, mode); return 0 }()
+        case let .colorMatrix(rows):
+            keptID = rows.withUnsafeBufferPointer { buffer in
+                if opened.cache != nil {
+                    return skb_offscreen_end_keep(context, 0, buffer.baseAddress, outerAlpha, mode, &outX, &outY, &outW, &outH)
+                }
+                skb_offscreen_end(context, 0, buffer.baseAddress, outerAlpha, mode)
+                return 0
+            }
+        case .mask, .shape:
+            keptID = opened.cache != nil
+                ? skb_offscreen_end_keep(context, 0, nil, outerAlpha, mode, &outX, &outY, &outW, &outH)
+                : { skb_offscreen_end(context, 0, nil, outerAlpha, mode); return 0 }()
+        case let .projection(p, origin):
+            let t = p.affine
+            [t.a, t.b, t.c, t.d, t.tx, t.ty].withUnsafeBufferPointer {
+                skb_offscreen_end_projected(context, $0.baseAddress, p.xPerspective, p.yPerspective, p.depth, origin.x, origin.y,
+                                            outerAlpha, mode)
+            }
+            keptID = 0
+        case let .threshold(low, high, c):
+            keptID = opened.cache != nil
+                ? skb_offscreen_end_threshold_keep(context, low, high, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
+                                                   outerAlpha, mode, &outX, &outY, &outW, &outH)
+                : { skb_offscreen_end_threshold(context, low, high, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
+                                                outerAlpha, mode); return 0 }()
+        case let .shadow(dx, dy, sigma, c, blend, options, layerOpacity):
+            let drawAlpha = outerAlpha * layerOpacity
+            keptID = opened.cache != nil
+                ? skb_offscreen_end_shadow_keep(context, dx, dy, sigma, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
+                                                blend, options, drawAlpha, mode, &outX, &outY, &outW, &outH)
+                : { skb_offscreen_end_shadow(context, dx, dy, sigma, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
+                                             blend, options, drawAlpha, mode); return 0 }()
+        case let .shader(shader, use, bounds, reach):
+            var ox: Int32 = 0, oy: Int32 = 0, ow: Int32 = 0, oh: Int32 = 0
+            var result: (any MTLTexture)?
+            if let shaders, let raw = skb_offscreen_texture(context, &ox, &oy, &ow, &oh) {
+                let source = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? any MTLTexture
+                result = shaders.runOnGPU(shader, as: use, source: source, width: Int(ow), height: Int(oh),
+                                          originX: Int(ox), originY: Int(oy), transform: matrix, space: drawingSpace,
+                                          images: typesetter.image)
+            }
+            let rx = abs(reach.x), ry = abs(reach.y)
+            let ptr = result.map { Unmanaged.passUnretained($0).toOpaque() }
+            keptID = opened.cache != nil
+                ? skb_offscreen_end_mtl_keep(context, ptr, space, use == .color ? 1 : 0,
+                                             Float(bounds.x - rx), Float(bounds.y - ry),
+                                             Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
+                                             outerAlpha, mode, &outX, &outY, &outW, &outH)
+                : { skb_offscreen_end_mtl(context, ptr, space, use == .color ? 1 : 0,
+                                          Float(bounds.x - rx), Float(bounds.y - ry),
+                                          Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
+                                          outerAlpha, mode); return 0 }()
+        }
+        if keptID != 0, let cache = opened.cache {
+            cachedEffects[cache.bucket, default: []].append(
+                KeptEffect(commands: cache.commands, matrix: cache.matrix, image: keptID,
+                           x: outX, y: outY, width: outW, height: outH, frame: frame)
+            )
+        }
     }
 
     /// Opens a group drawn apart and mixed as a whole: inside, drawings are opaque as they are, and mix over what is behind.

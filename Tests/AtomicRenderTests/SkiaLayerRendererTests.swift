@@ -1341,5 +1341,73 @@ struct SkiaLayerRendererTests {
             }
         }
     }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func shadowLayersAreCachedAndMatchCoreGraphics() throws {
+        let shadow = RenderShadow(offset: RenderPoint(x: 0, y: 4), blur: 8, color: RenderColor(red: 0, green: 0, blue: 0, alpha: 0.35))
+        let cardRect = RenderRect(x: 0, y: 0, width: 60, height: 40)
+        let cardPath = RenderPath.roundedRect(cardRect, radius: 8)
+        let grad = RenderPaint.linearGradient(
+            stops: [
+                RenderGradientStop(color: RenderColor(red: 0.2, green: 0.5, blue: 0.95, alpha: 1), location: 0),
+                RenderGradientStop(color: RenderColor(red: 0.55, green: 0.3, blue: 0.85, alpha: 0.85), location: 1),
+            ],
+            start: RenderPoint(x: 0, y: 0), end: RenderPoint(x: 0, y: 40)
+        )
+        func makeList(shift: Double, opacity: Double = 1, explicitBounds: Bool = true, colorOverride: RenderPaint? = nil) -> RenderDisplayList {
+            let paint = colorOverride ?? grad
+            let bounds: RenderRect? = explicitBounds ? cardRect : nil
+            return RenderDisplayList(commands: [
+                .fill(.rect(RenderRect(x: 0, y: 0, width: 220, height: 100)), paint: .color(RenderColor(red: 1, green: 1, blue: 1, alpha: 1))),
+                // Two identical cards separated by an integer translation: second card hits cache in the same frame.
+                .save,
+                .transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: 20 + shift, ty: 24)),
+                .beginLayer(opacity: opacity, shadow: shadow, bounds: bounds),
+                .fill(cardPath, paint: paint),
+                .endLayer,
+                .restore,
+                .save,
+                .transform(RenderTransform(a: 1, b: 0, c: 0, d: 1, tx: 110 + shift, ty: 24)),
+                .beginLayer(opacity: opacity, shadow: shadow, bounds: bounds),
+                .fill(cardPath, paint: paint),
+                .endLayer,
+                .restore,
+            ])
+        }
+        func bgraToRgba(_ bytes: [UInt8]) -> [UInt8] {
+            var copy = bytes
+            for index in stride(from: 0, to: copy.count, by: 4) { copy.swapAt(index, index + 2) }
+            return copy
+        }
+        for scale in [1.0, 2.0] {
+            let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
+            let frame = CGRect(x: 0, y: 0, width: 220, height: 100)
+            let list1 = makeList(shift: 0, opacity: 1, explicitBounds: true)
+            let skia1 = bgraToRgba(try #require(renderer.renderAndRead(list1, origin: RenderPoint(x: 0, y: 0), frame: frame, scale: scale)).pixels)
+            #expect(renderer.drawnApart == 0)
+            #expect(renderer.cachedEffectHits >= 1, "expected same-frame shadow cache hit at \(scale)x")
+            let (cg1, _) = try pixels(list1, width: 220, height: 100, scale: scale)
+            let diff1 = difference(cg1, skia1)
+            #expect(diff1.mean < 2 && diff1.far < 0.01, "explicit bounds at \(scale)x: \(diff1)")
+
+            // Next frame shifted by integer pixels: both cards hit cache.
+            let hitsBefore = renderer.cachedEffectHits
+            let list2 = makeList(shift: 12, opacity: 1, explicitBounds: true)
+            let skia2 = bgraToRgba(try #require(renderer.renderAndRead(list2, origin: RenderPoint(x: 0, y: 0), frame: frame, scale: scale)).pixels)
+            #expect(renderer.cachedEffectHits >= hitsBefore + 2, "expected cross-frame shadow cache hits at \(scale)x")
+            let (cg2, _) = try pixels(list2, width: 220, height: 100, scale: scale)
+            let diff2 = difference(cg2, skia2)
+            #expect(diff2.mean < 2 && diff2.far < 0.01, "shifted frame at \(scale)x: \(diff2)")
+
+            // Nil-bounds layer also matches CoreGraphics, caches, and updates when content changes.
+            let list3 = makeList(shift: 0, opacity: 1, explicitBounds: false,
+                                 colorOverride: .color(RenderColor(red: 0.9, green: 0.25, blue: 0.2, alpha: 1)))
+            let skia3 = bgraToRgba(try #require(renderer.renderAndRead(list3, origin: RenderPoint(x: 0, y: 0), frame: frame, scale: scale)).pixels)
+            let (cg3, _) = try pixels(list3, width: 220, height: 100, scale: scale)
+            let diff3 = difference(cg3, skia3)
+            #expect(diff3.mean < 2 && diff3.far < 0.01, "nil bounds at \(scale)x: \(diff3)")
+            #expect(difference(skia1, skia3).mean > 2, "changed shadow layer content must redraw")
+        }
+    }
 }
 #endif
