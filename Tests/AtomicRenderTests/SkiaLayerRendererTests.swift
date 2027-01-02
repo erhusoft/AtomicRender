@@ -68,15 +68,13 @@ struct SkiaLayerRendererTests {
     func whatSkiaDoesNotDrawIsDrawnByCoreGraphicsInItsPlace() throws {
         let list = RenderDisplayList(commands: [
             .fill(.rect(.init(x: 0, y: 0, width: 100, height: 64)), paint: .color(.init(red: 1, green: 1, blue: 1))),
-            .beginFilter(.color(RenderShader(library: .main, name: "missing")), bounds: .init(x: 0, y: 0, width: 100, height: 64)),
-            .fill(.ellipse(in: .init(x: 20, y: 16, width: 60, height: 30)), paint: .color(red)),
-            .endFilter,
+            .control(RenderControl(.pushButton), in: .init(x: 16, y: 18, width: 68, height: 24)),
         ])
         let (native, skia) = try pixels(list, width: 100, height: 64, scale: 2)
         let apart = difference(native, skia)
         let renderer = try #require(SkiaLayerRenderer.makeAnyway { NativeMacRenderer() })
         _ = renderer.renderAndRead(list, origin: RenderPoint(x: 0, y: 0), frame: CGRect(x: 0, y: 0, width: 100, height: 64), scale: 2)
-        #expect(renderer.drawnApart == 1 && renderer.apartBreakdown["filter(color shader)"] == 1 && apart.mean < 1 && apart.far == 0,
+        #expect(renderer.drawnApart == 1 && renderer.apartBreakdown["control(pushButton)"] == 1 && apart.mean < 1 && apart.far == 0,
                 "\(apart), breakdown: \(renderer.apartBreakdown)")
     }
 
@@ -565,6 +563,58 @@ struct SkiaLayerRendererTests {
         let (native, _) = try pixels(unclipped, width: 120, height: 80, scale: 2)
         let diff = difference(native, skia)
         #expect(renderer.cachedEffectHits == 0 && diff.mean < 2 && diff.far < 0.01, "unclipped after clipped: \(diff)")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func metalShadersMatchCoreGraphicsOnGPU() throws {
+        let library = RenderShader.Library.file(
+            URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent("Fixtures/shaders.metallib"))
+        let green = RenderColor(red: 0, green: 1, blue: 0)
+        let area = RenderRect(x: 10, y: 5, width: 100, height: 70)
+        func shader(_ name: String, _ arguments: RenderShader.Argument...) -> RenderShader {
+            RenderShader(library: library, name: name, arguments: arguments).over(area)
+        }
+        let half = RenderDisplayList(commands: [.fill(.rect(.init(x: 0, y: 0, width: 5, height: 10)), paint: .color(blue))])
+        let cases: [(String, [RenderCommand], Bool)] = [
+            ("color swapped", [.beginFilter(.color(shader("swapped")), bounds: area)] + shapes + [.endFilter], true),
+            ("color fade", [.beginFilter(.color(shader("fade", .floats([0.5]))), bounds: area)] + shapes + [.endFilter], true),
+            ("color fill empty", [.beginFilter(.color(shader("fill", .color(green))), bounds: area),
+                                  .fill(.rect(.init(x: 20, y: 15, width: 40, height: 30)), paint: .color(red)), .endFilter], true),
+            ("color ramp boundingRect", [.beginFilter(.color(shader("ramp", .boundingRect)), bounds: area)] + shapes + [.endFilter], true),
+            ("color pick colorArray", [.beginFilter(.color(shader("pick", .colorArray([green, blue]))), bounds: area)] + shapes + [.endFilter], true),
+            ("color photo image", [.beginFilter(.color(shader("photo", .image(half, width: 10, height: 10, scale: 2))), bounds: area)] + shapes + [.endFilter], true),
+            ("distortion shifted", [.beginFilter(.distortion(shader("shifted", .floats([-8, 4])), reach: .init(x: 8, y: 4)), bounds: area)] + shapes + [.endFilter], true),
+            ("distortion zero reach", [.beginFilter(.distortion(shader("shifted", .floats([-8, 0])), reach: .init(x: 0, y: 0)), bounds: area)] + shapes + [.endFilter], true),
+            ("layer soften", [.beginFilter(.layer(shader("soften", .floats([4])), reach: .init(x: 4, y: 0)), bounds: area)] + shapes + [.endFilter], true),
+            ("fill checks", [.fill(.ellipse(in: area), paint: .shader(shader("checks", .floats([6]), .color(green), .color(blue))))], true),
+            ("stroke checks", [.stroke(.roundedRect(.init(x: 18, y: 13, width: 84, height: 54), radius: 10),
+                                       paint: .shader(shader("checks", .floats([5]), .color(red), .color(blue))),
+                                       style: .init(width: 6))], true),
+            ("faded + multiply", [.opacity(0.7), .save, .blend(.multiply),
+                                  .beginFilter(.color(shader("swapped")), bounds: area)] + shapes + [.endFilter, .restore], true),
+            // Invalid shaders: color keeps original unchanged, distortion and layer draw nothing.
+            ("invalid color fallback", [.beginFilter(.color(shader("missing")), bounds: area)] + shapes + [.endFilter], true),
+            ("invalid distortion empty", [.beginFilter(.distortion(shader("missing"), reach: .init(x: 4, y: 4)), bounds: area)] + shapes + [.endFilter], false),
+            ("invalid layer empty", [.beginFilter(.layer(shader("missing"), reach: .init(x: 4, y: 4)), bounds: area)] + shapes + [.endFilter], false),
+        ]
+        let empty = try pixels(RenderDisplayList(commands: []), width: 120, height: 80, scale: 1).native
+        for (name, commands, expectsNonEmpty) in cases {
+            for scale in [1.0, 2.0] {
+                let apart = try effectPixels(commands, scale: scale)
+                #expect(apart.drawnApart == 0 && apart.mean < 2 && apart.far < 0.01, "\(name) at \(scale)×: \(apart)")
+            }
+            if expectsNonEmpty {
+                let drawn = try pixels(RenderDisplayList(commands: commands), width: 120, height: 80, scale: 1).skia
+                #expect(difference(drawn, empty).mean > 1, "\(name) drew nothing")
+            }
+        }
+        // Display P3 color argument in a Metal shader.
+        let p3List = RenderDisplayList(commands: [
+            .fill(.rect(area), paint: .shader(shader("checks", .floats([8]), .color(p3Red), .color(blue)))),
+        ])
+        let (p3Native, p3Skia) = try pixelsInP3(p3List, width: 120, height: 80)
+        let p3Diff = difference(p3Native, p3Skia)
+        #expect(p3Diff.mean < 2 && p3Diff.far < 0.01, "P3 shader: \(p3Diff)")
     }
 
     @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))

@@ -719,7 +719,7 @@ import ImageIO
     }
 
     /// The pixels of an image that a shader takes.
-    private func image(_ list: RenderDisplayList, _ width: Double, _ height: Double, _ scale: Double) -> CGImage? {
+    func image(_ list: RenderDisplayList, _ width: Double, _ height: Double, _ scale: Double) -> CGImage? {
         if list.commands.count == 1, case let .image(image, _) = list.commands[0], case let .bitmap(bitmap) = image.source,
            image.tint == nil, CFGetTypeID(bitmap.native) == CGImage.typeID {
             return (bitmap.native as! CGImage)

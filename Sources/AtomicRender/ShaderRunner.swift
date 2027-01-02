@@ -30,10 +30,56 @@ import Metal
     /// The latest images that were given to a function.
     private var textures: [(argument: RenderShader.Argument, space: CGColorSpace, texture: any MTLTexture)] = []
 
-    private init?(device: any MTLDevice) {
-        guard let queue = device.makeCommandQueue(), let readers = try? device.makeLibrary(source: Self.readerSource, options: nil)
+    init?(device: any MTLDevice, queue: (any MTLCommandQueue)? = nil) {
+        guard let queue = queue ?? device.makeCommandQueue(),
+              let readers = try? device.makeLibrary(source: Self.readerSource, options: nil)
         else { return nil }
         (self.device, self.queue, self.readers) = (device, queue, readers)
+    }
+
+    /// Runs `shader` directly on GPU textures in the shared command queue without CPU readback.
+    /// `transform` maps local coordinates to root device pixels (y down), and `(originX, originY)` is the top-left of
+    /// `source` and the returned texture in root device pixels.
+    func runOnGPU(_ shader: RenderShader, as use: Use, source: (any MTLTexture)?, width: Int, height: Int,
+                  originX: Int, originY: Int, transform: CGAffineTransform, space: CGColorSpace,
+                  images: (RenderDisplayList, Double, Double, Double) -> CGImage?) -> (any MTLTexture)? {
+        guard width > 0, height > 0, width <= 16384, height <= 16384 else { return nil }
+        if use != .fill, source == nil { return nil }
+        let place = shader.place
+        let toPixels = CGAffineTransform(a: place.a, b: place.b, c: place.c, d: place.d, tx: place.tx, ty: place.ty)
+            .concatenating(transform)
+            .concatenating(CGAffineTransform(translationX: -Double(originX), y: -Double(originY)))
+        guard abs(toPixels.a * toPixels.d - toPixels.b * toPixels.c) > 1e-12 else { return nil }
+        guard let arguments = Arguments(shader, space: space, images: { argument in
+            self.texture(of: argument, space: space, images: images)
+        }), let pipeline = pipeline(for: shader, use: use, readers: arguments.readers) else { return nil }
+
+        let description = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width, height: height, mipmapped: false)
+        description.usage = [.shaderRead, .shaderWrite]
+        description.storageMode = .private
+        guard let result = device.makeTexture(descriptor: description) else { return nil }
+
+        let from = toPixels.inverted(), wide = Double(width), high = Double(height)
+        let numbers: [Double] = [
+            from.a, from.b, from.c, from.d, from.tx, from.ty,
+            toPixels.a / wide, toPixels.b / high, toPixels.c / wide, toPixels.d / high, toPixels.tx / wide, toPixels.ty / high,
+            0.5 / wide, 0.5 / high, 1 - 0.5 / wide, 1 - 0.5 / high, shader.opacity, 0,
+        ]
+        let uniforms = numbers.map { Float($0) }
+        guard let data = arguments.bytes.withUnsafeBytes({ device.makeBuffer(bytes: $0.baseAddress!, length: $0.count, options: .storageModeShared) }),
+              let commands = queue.makeCommandBuffer(), let encoder = commands.makeComputeCommandEncoder() else { return nil }
+        encoder.setComputePipelineState(pipeline)
+        encoder.setTexture(result, index: 0)
+        encoder.setTexture(source, index: 1)
+        for (index, texture) in arguments.textures.enumerated() { encoder.setTexture(texture, index: index + 2) }
+        encoder.setBytes(uniforms, length: uniforms.count * MemoryLayout<Float>.stride, index: 0)
+        encoder.setBuffer(data, offset: 0, index: 1)
+        let across = pipeline.threadExecutionWidth, down = max(1, pipeline.maxTotalThreadsPerThreadgroup / across)
+        encoder.dispatchThreadgroups(MTLSize(width: (width + across - 1) / across, height: (height + down - 1) / down, depth: 1),
+                                     threadsPerThreadgroup: MTLSize(width: across, height: down, depth: 1))
+        encoder.endEncoding()
+        commands.commit()
+        return result
     }
 
     /// The color each pixel of `area` gets, which is that of `input`; `nil` when the function cannot be run.

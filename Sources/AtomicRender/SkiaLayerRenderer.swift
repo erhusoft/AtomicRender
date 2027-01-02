@@ -18,12 +18,13 @@ import QuartzCore
         let device: MTLDevice
         let queue: MTLCommandQueue
         let context: OpaquePointer
+        let shaders: ShaderRunner?
     }
     private static let gpu: GPU? = {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue(),
               let context = skb_create_with(Unmanaged.passUnretained(device).toOpaque(),
                                             Unmanaged.passUnretained(queue).toOpaque()) else { return nil }
-        return GPU(device: device, queue: queue, context: context)
+        return GPU(device: device, queue: queue, context: context, shaders: ShaderRunner(device: device, queue: queue))
     }()
 
     /// A renderer for a window, when windows draw with Skia and there is a GPU.
@@ -42,6 +43,7 @@ import QuartzCore
     /// The layer it draws in, to be put where the content of the window goes.
     public let layer = CAMetalLayer()
     private let context: OpaquePointer
+    private let shaders: ShaderRunner?
     private let drawingApart: () -> NativeMacRenderer
     /// The opacity and the transform of each open group, the last one being the current.
     private var alpha: [Double] = [1]
@@ -57,6 +59,7 @@ import QuartzCore
         case projection(RenderProjection, origin: RenderPoint)
         case threshold(low: Float, high: Float, color: RenderColor)
         case shadow(dx: Float, dy: Float, sigma: Float, color: RenderColor, blend: Int32, options: Int32)
+        case shader(RenderShader, use: ShaderRunner.Use, bounds: RenderRect, reach: RenderPoint)
         case mask(RenderDisplayList, bounds: RenderRect)
         /// A mask of one shape, drawn as a clip, in a layer when it is not opaque as a whole.
         case shape(layered: Bool)
@@ -144,6 +147,7 @@ import QuartzCore
 
     private init(gpu: GPU, drawingApart: @escaping () -> NativeMacRenderer) {
         context = gpu.context
+        shaders = gpu.shaders
         self.drawingApart = drawingApart
         layer.device = gpu.device
         layer.pixelFormat = .bgra8Unorm
@@ -457,9 +461,8 @@ import QuartzCore
             return true
         case let .beginFilter(filter, _):
             switch filter {
-            case .alphaThreshold: return true
+            case .alphaThreshold, .color, .distortion, .layer: return true
             case let .shadow(_, blend, _): return skia(blend) != nil
-            case .color, .distortion, .layer: return false
             }
         default:
             return false
@@ -479,7 +482,7 @@ import QuartzCore
             return valid(stops) && start.isFinite && end.isFinite && start >= 0 && end > start && heightScale.isFinite
                 && heightScale > 0
         case let .conicGradient(stops, _, angle): return valid(stops) && angle.isFinite
-        case .shader: return false
+        case .shader: return true
         }
     }
 
@@ -588,11 +591,38 @@ import QuartzCore
         case let .fill(path, .color(c), rule):
             build(path)
             skb_fill(context, rule == .evenOdd ? 1 : 0, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha * a))
+        case let .fill(path, .shader(shader), rule):
+            guard let shaders else { return false }
+            build(path)
+            var x: Int32 = 0, y: Int32 = 0, w: Int32 = 0, h: Int32 = 0
+            guard skb_path_device_bounds(context, 1, &x, &y, &w, &h) != 0 else { return true }
+            if let texture = shaders.runOnGPU(shader, as: .fill, source: nil, width: Int(w), height: Int(h),
+                                              originX: Int(x), originY: Int(y), transform: matrix, space: drawingSpace,
+                                              images: typesetter.image) {
+                if skb_shader_mtl(context, Unmanaged.passUnretained(texture).toOpaque(), x, y, w, h, space) != 0 {
+                    skb_fill(context, rule == .evenOdd ? 1 : 0, 0, 0, 0, Float(a))
+                    skb_shader_clear(context)
+                }
+            }
         case let .fill(path, paint, rule):
             build(path)
             setShader(paint)
             skb_fill(context, rule == .evenOdd ? 1 : 0, 0, 0, 0, Float(a))
             skb_shader_clear(context)
+        case let .stroke(path, .shader(shader), style):
+            guard let shaders else { return false }
+            build(path)
+            var x: Int32 = 0, y: Int32 = 0, w: Int32 = 0, h: Int32 = 0
+            let outset = Float(style.width * max(style.miterLimit, 1) + 1)
+            guard skb_path_device_bounds(context, outset, &x, &y, &w, &h) != 0 else { return true }
+            if let texture = shaders.runOnGPU(shader, as: .fill, source: nil, width: Int(w), height: Int(h),
+                                              originX: Int(x), originY: Int(y), transform: matrix, space: drawingSpace,
+                                              images: typesetter.image) {
+                if skb_shader_mtl(context, Unmanaged.passUnretained(texture).toOpaque(), x, y, w, h, space) != 0 {
+                    stroke(style, 0, 0, 0, Float(a))
+                    skb_shader_clear(context)
+                }
+            }
         case let .stroke(path, paint, style) where !Self.isColor(paint):
             build(path)
             setShader(paint)
@@ -824,8 +854,24 @@ import QuartzCore
                 effects.append(OpenEffect(kind: .shadow(dx: dx, dy: dy, sigma: sigma, color: shadow.color, blend: mode,
                                                         options: Int32(options.rawValue)), cache: nextCache))
                 open()
-            case .color, .distortion, .layer:
-                return false
+            case let .color(shader):
+                guard shaders != nil,
+                      skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
+                                          spread, 1) != 0 else { return false }
+                effects.append(OpenEffect(kind: .shader(shader, use: .color, bounds: bounds, reach: RenderPoint(x: 0, y: 0)), cache: nil))
+                open()
+            case let .distortion(shader, reach):
+                guard shaders != nil,
+                      skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
+                                          spread, 1) != 0 else { return false }
+                effects.append(OpenEffect(kind: .shader(shader, use: .distortion, bounds: bounds, reach: reach), cache: nil))
+                open()
+            case let .layer(shader, reach):
+                guard shaders != nil,
+                      skb_offscreen_begin(context, Float(bounds.x), Float(bounds.y), Float(bounds.width), Float(bounds.height),
+                                          spread, 1) != 0 else { return false }
+                effects.append(OpenEffect(kind: .shader(shader, use: .layer, bounds: bounds, reach: reach), cache: nil))
+                open()
             }
         case .endBlur, .endColorMatrix, .endMask, .endProjection, .endFilter:
             guard let opened = effects.popLast() else { return true }
@@ -886,6 +932,21 @@ import QuartzCore
                                                     blend, options, outerAlpha, mode, &outX, &outY, &outW, &outH)
                     : { skb_offscreen_end_shadow(context, dx, dy, sigma, Float(c.red), Float(c.green), Float(c.blue), Float(c.alpha),
                                                  blend, options, outerAlpha, mode); return 0 }()
+            case let .shader(shader, use, bounds, reach):
+                var ox: Int32 = 0, oy: Int32 = 0, ow: Int32 = 0, oh: Int32 = 0
+                var result: (any MTLTexture)?
+                if let shaders, let raw = skb_offscreen_texture(context, &ox, &oy, &ow, &oh) {
+                    let source = Unmanaged<AnyObject>.fromOpaque(raw).takeUnretainedValue() as? any MTLTexture
+                    result = shaders.runOnGPU(shader, as: use, source: source, width: Int(ow), height: Int(oh),
+                                              originX: Int(ox), originY: Int(oy), transform: matrix, space: drawingSpace,
+                                              images: typesetter.image)
+                }
+                let rx = abs(reach.x), ry = abs(reach.y)
+                let ptr = result.map { Unmanaged.passUnretained($0).toOpaque() }
+                skb_offscreen_end_mtl(context, ptr, space, use == .color ? 1 : 0,
+                                      Float(bounds.x - rx), Float(bounds.y - ry), Float(bounds.width + 2 * rx), Float(bounds.height + 2 * ry),
+                                      outerAlpha, mode)
+                keptID = 0
             }
             if keptID != 0, let cache = opened.cache {
                 cachedEffects[cache.bucket, default: []].append(
