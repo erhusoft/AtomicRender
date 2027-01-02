@@ -1,4 +1,5 @@
 #if os(macOS)
+import AppKit
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -1407,6 +1408,120 @@ struct SkiaLayerRendererTests {
             let diff3 = difference(cg3, skia3)
             #expect(diff3.mean < 2 && diff3.far < 0.01, "nil bounds at \(scale)x: \(diff3)")
             #expect(difference(skia1, skia3).mean > 2, "changed shadow layer content must redraw")
+        }
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func systemAccentKeyCachesPerAppearanceAndInvalidatesOnSystemColorsChange() throws {
+        let cache = NativeMacRenderer.systemAccentCache
+        let lock = NSLock()
+        var callCount = 0
+        var accentValue: UInt32 = 0x112233FF
+        cache.provider = { isDark in
+            lock.lock()
+            callCount += 1
+            let base = accentValue
+            lock.unlock()
+            return isDark ? (base ^ 0x00FF0000) : base
+        }
+        cache.invalidate()
+        defer {
+            cache.provider = nil
+            cache.invalidate()
+        }
+
+        let renderer = NativeMacRenderer()
+        let rect = RenderRect(x: 0, y: 0, width: 96, height: 28)
+        let lightButton = RenderControl(.pushButton, isProminent: true, isDark: false, isActive: true)
+        let darkButton = RenderControl(.pushButton, isProminent: true, isDark: true, isActive: true)
+
+        // First light lookup computes once; repeated light lookups reuse cached accent key.
+        let pic1 = try #require(renderer.controlPicture(of: lightButton, in: rect, matrix: .identity))
+        let pic2 = try #require(renderer.controlPicture(of: lightButton, in: rect, matrix: .identity))
+        #expect(callCount == 1)
+        #expect(pic1.image === pic2.image)
+
+        // Dark appearance caches independently without invalidating light.
+        let darkPic = try #require(renderer.controlPicture(of: darkButton, in: rect, matrix: .identity))
+        _ = try #require(renderer.controlPicture(of: lightButton, in: rect, matrix: .identity))
+        #expect(callCount == 2)
+        #expect(darkPic.image !== pic1.image)
+
+        // Changing the system accent color notification must invalidate both cached accent keys and re-rasterize.
+        lock.lock()
+        accentValue = 0xAABBCCFF
+        lock.unlock()
+        NotificationCenter.default.post(name: NSColor.systemColorsDidChangeNotification, object: nil)
+        let pic3 = try #require(renderer.controlPicture(of: lightButton, in: rect, matrix: .identity))
+        #expect(callCount == 3)
+        #expect(pic3.image !== pic1.image, "accent change must miss the old cached control bitmap")
+    }
+
+    @Test(.enabled(if: SkiaLayerRenderer.isBuiltIn))
+    func truncatedUnderlinedTextMatchesCoreGraphicsWithoutDrawingApart() throws {
+        let longWords = "Underlined text that is much longer than the box and must truncate cleanly with an ellipsis"
+        let stops: [RenderGradientStop] = [
+            .init(color: .init(red: 0.9, green: 0.1, blue: 0.3), location: 0),
+            .init(color: .init(red: 0.1, green: 0.3, blue: 0.9), location: 1),
+        ]
+
+        var tail = RenderText(longWords, fontSize: 14)
+        tail.isUnderlined = true
+        tail.lineLimit = 1
+        tail.truncation = .tail
+
+        var middle = RenderText(longWords, fontSize: 14)
+        middle.isUnderlined = true
+        middle.underlineStyle = .init(pattern: .dash, color: .init(red: 0.85, green: 0.15, blue: 0.1))
+        middle.lineLimit = 1
+        middle.truncation = .middle
+
+        var head = RenderText(longWords, fontSize: 14)
+        head.isUnderlined = true
+        head.lineLimit = 1
+        head.truncation = .head
+
+        var gradient = RenderText(longWords, fontSize: 15)
+        gradient.isUnderlined = true
+        gradient.gradient = .init(.linearGradient(stops: stops, start: .init(x: 0, y: 0), end: .init(x: 1, y: 0)))
+        gradient.lineLimit = 1
+        gradient.truncation = .tail
+
+        var multiline = RenderText(longWords, fontSize: 13)
+        multiline.isUnderlined = true
+        multiline.lineLimit = 2
+        multiline.truncation = .tail
+
+        let cases: [(String, RenderText, Double, Double)] = [
+            ("tail", tail, 150, 28),
+            ("middle colored dash", middle, 160, 28),
+            ("head", head, 150, 28),
+            ("gradient tail", gradient, 160, 30),
+            ("multiline tail", multiline, 150, 48),
+        ]
+        for (name, text, width, height) in cases {
+            var plain = text
+            plain.isUnderlined = false
+            for (scale, maxMean, maxFar) in [(1.0, 4.5, 0.045), (2.0, 3.5, 0.03)] {
+                let apart = try decoratedPixels(text, width: width, height: height, scale: scale)
+                let plainApart = try decoratedPixels(plain, width: width, height: height, scale: scale)
+                #expect(apart.drawnApart == 0, "\(name) at \(scale)x went apart: \(apart.drawnApart)")
+                // Underline itself adds negligible error beyond glyph-edge smoothing of the same truncated text.
+                #expect(apart.mean < maxMean && apart.far < maxFar, "\(name) at \(scale)x: \(apart) (plain: \(plainApart))")
+                let underlineAllowance = scale == 1.0 ? 1.2 : 0.5
+                #expect(apart.mean <= plainApart.mean + underlineAllowance, "\(name) at \(scale)x underline added delta: \(apart) vs plain \(plainApart)")
+                // Confirm non-empty rendering (diff against blank white image > 2).
+                let blank = RenderDisplayList(commands: [
+                    .fill(.rect(.init(x: 0, y: 0, width: width, height: height)), paint: .color(.white))
+                ])
+                let (_, blankSkia) = try pixels(blank, width: Int(width), height: Int(height), scale: scale)
+                let list = RenderDisplayList(commands: [
+                    .fill(.rect(.init(x: 0, y: 0, width: width, height: height)), paint: .color(.white)),
+                    .text(text, in: .init(x: 4, y: 4, width: width - 8, height: height - 8)),
+                ])
+                let (_, actualSkia) = try pixels(list, width: Int(width), height: Int(height), scale: scale)
+                #expect(difference(blankSkia, actualSkia).mean > 2.0, "\(name) at \(scale)x drew nothing")
+            }
         }
     }
 }

@@ -376,6 +376,8 @@ struct RenderTextLayout {
         var bottom: Double
         /// Whether there is an ellipsis in place of the rest of the text.
         var isTruncated = false
+        /// The layout width used to truncate this line, when `isTruncated` is true.
+        var truncationWidth: Double?
         /// The width it is cut at, when not even an ellipsis has room.
         var cut: Double?
     }
@@ -517,34 +519,68 @@ struct RenderTextLayout {
     /// cannot be made again alike.
     func underlines(of lines: Lines, line number: Int, color: CGColor, gradient: Int = -1) -> CTLine? {
         let shown = lines[number]
-        guard !shown.isTruncated else { return nil }
         let runs = CTLineGetGlyphRuns(shown.line) as! [CTRun]
         func matches(_ look: Look) -> Bool {
             guard look.isUnderlined else { return false }
             return gradient < 0 ? (look.gradient < 0 || look.underlineColor != nil) : (look.gradient == gradient && look.underlineColor == nil)
         }
         guard runs.contains(where: { matches(Look($0)) }) else { return nil }
-        let range = CTLineGetStringRange(shown.line)
-        guard shown.start >= 0, shown.start + range.length <= source.length else { return nil }
-        let copy = NSMutableAttributedString(attributedString: source.attributedSubstring(from: NSRange(location: shown.start, length: range.length)))
-        let all = NSRange(location: 0, length: copy.length)
         let clear = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 0)
         let black = CGColor(srgbRed: 0, green: 0, blue: 0, alpha: 1)
-        copy.removeAttribute(NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String), range: all)
-        copy.addAttribute(NSAttributedString.Key(kCTForegroundColorAttributeName as String), value: clear, range: all)
-        for run in runs {
-            let look = Look(run), part = CTRunGetStringRange(run)
-            guard look.isUnderlined else { continue }
-            let local = NSRange(location: part.location - range.location, length: part.length)
-            if matches(look) {
-                let lineColor = gradient < 0 ? (look.underlineColor ?? look.color ?? color) : black
-                copy.addAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), value: lineColor, range: local)
-            } else {
-                copy.removeAttribute(NSAttributedString.Key(kCTUnderlineStyleAttributeName as String), range: local)
-                copy.removeAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), range: local)
+        let made: CTLine
+        if shown.isTruncated {
+            guard let width = shown.truncationWidth else { return nil }
+            let (rest, ellipsis) = truncatedParts(from: shown.start)
+            func prepare(_ target: NSMutableAttributedString) {
+                let all = NSRange(location: 0, length: target.length)
+                guard all.length > 0 else { return }
+                var updates: [(NSRange, CGColor?)] = []
+                target.enumerateAttributes(in: all, options: []) { attrs, subrange, _ in
+                    let look = Look(attrs as NSDictionary)
+                    guard look.isUnderlined else { return }
+                    if matches(look) {
+                        let lineColor = gradient < 0 ? (look.underlineColor ?? look.color ?? color) : black
+                        updates.append((subrange, lineColor))
+                    } else {
+                        updates.append((subrange, nil))
+                    }
+                }
+                target.removeAttribute(NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String), range: all)
+                target.addAttribute(NSAttributedString.Key(kCTForegroundColorAttributeName as String), value: clear, range: all)
+                for (subrange, lineColor) in updates {
+                    if let lineColor {
+                        target.addAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), value: lineColor, range: subrange)
+                    } else {
+                        target.removeAttribute(NSAttributedString.Key(kCTUnderlineStyleAttributeName as String), range: subrange)
+                        target.removeAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), range: subrange)
+                    }
+                }
             }
+            prepare(rest)
+            prepare(ellipsis)
+            let full = CTLineCreateWithAttributedString(rest)
+            made = CTLineCreateTruncatedLine(full, width, truncationType, CTLineCreateWithAttributedString(ellipsis)) ?? full
+        } else {
+            let range = CTLineGetStringRange(shown.line)
+            guard shown.start >= 0, shown.start + range.length <= source.length else { return nil }
+            let copy = NSMutableAttributedString(attributedString: source.attributedSubstring(from: NSRange(location: shown.start, length: range.length)))
+            let all = NSRange(location: 0, length: copy.length)
+            copy.removeAttribute(NSAttributedString.Key(kCTForegroundColorFromContextAttributeName as String), range: all)
+            copy.addAttribute(NSAttributedString.Key(kCTForegroundColorAttributeName as String), value: clear, range: all)
+            for run in runs {
+                let look = Look(run), part = CTRunGetStringRange(run)
+                guard look.isUnderlined else { continue }
+                let local = NSRange(location: part.location - range.location, length: part.length)
+                if matches(look) {
+                    let lineColor = gradient < 0 ? (look.underlineColor ?? look.color ?? color) : black
+                    copy.addAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), value: lineColor, range: local)
+                } else {
+                    copy.removeAttribute(NSAttributedString.Key(kCTUnderlineStyleAttributeName as String), range: local)
+                    copy.removeAttribute(NSAttributedString.Key(kCTUnderlineColorAttributeName as String), range: local)
+                }
+            }
+            made = CTLineCreateWithAttributedString(copy)
         }
-        let made = CTLineCreateWithAttributedString(copy)
         // The same letters in the same places, or nothing.
         guard CTLineGetGlyphCount(made) == CTLineGetGlyphCount(shown.line),
               abs(CTLineGetTypographicBounds(made, nil, nil, nil) - CTLineGetTypographicBounds(shown.line, nil, nil, nil)) < 0.01
@@ -724,6 +760,7 @@ struct RenderTextLayout {
         let lineWidth = CTLineGetTypographicBounds(line, nil, nil, nil)
         lines[kept - 1].line = line
         lines[kept - 1].isTruncated = true
+        lines[kept - 1].truncationWidth = width
         // After it there is only what its letters take.
         if kept > 1 || text.lineLimit != 1 { lines[kept - 1].bottom -= metrics(in: CFRange(location: lines[kept - 1].start, length: 1)).room }
         if isCut {
@@ -767,16 +804,22 @@ struct RenderTextLayout {
         return covered < line.count ? found.union(metrics) : found
     }
 
-    /// The rest of the text from `location`, on one line ending with an ellipsis where it passes `width`, or where the
-    /// line ends with more of them after it.
-    private func truncated(from location: Int, width: Double) -> (line: CTLine, isCut: Bool) {
+    private var truncationType: CTLineTruncationType {
+        switch text.truncation {
+        case .head: .start
+        case .middle: .middle
+        case .tail: .end
+        }
+    }
+
+    private func truncatedParts(from location: Int) -> (rest: NSMutableAttributedString, ellipsis: NSMutableAttributedString) {
         let start = min(max(0, location), source.length)
         let rest = NSMutableAttributedString(attributedString: source.attributedSubstring(
             from: NSRange(location: start, length: source.length - start)))
         var attributes = rest.length > 0 ? rest.attributes(at: 0, effectiveRange: nil)
             : source.length > 0 ? source.attributes(at: 0, effectiveRange: nil) : [:]
         attributes[NSAttributedString.Key(kCTRunDelegateAttributeName as String)] = nil
-        let ellipsis = NSAttributedString(string: "\u{2026}", attributes: attributes)
+        let ellipsis = NSMutableAttributedString(string: "\u{2026}", attributes: attributes)
         let lineBreak = (rest.string as NSString).range(of: "\n")
         if lineBreak.location != NSNotFound {
             if text.truncation == .tail {
@@ -787,13 +830,15 @@ struct RenderTextLayout {
                 rest.mutableString.replaceOccurrences(of: "\n", with: " ", range: NSRange(location: 0, length: rest.length))
             }
         }
+        return (rest, ellipsis)
+    }
+
+    /// The rest of the text from `location`, on one line ending with an ellipsis where it passes `width`, or where the
+    /// line ends with more of them after it.
+    private func truncated(from location: Int, width: Double) -> (line: CTLine, isCut: Bool) {
+        let (rest, ellipsis) = truncatedParts(from: location)
         let line = CTLineCreateWithAttributedString(rest)
-        let type: CTLineTruncationType = switch text.truncation {
-        case .head: .start
-        case .middle: .middle
-        case .tail: .end
-        }
-        guard let short = CTLineCreateTruncatedLine(line, width, type, CTLineCreateWithAttributedString(ellipsis)) else {
+        guard let short = CTLineCreateTruncatedLine(line, width, truncationType, CTLineCreateWithAttributedString(ellipsis)) else {
             return (line, true)
         }
         return (short, false)
@@ -932,7 +977,10 @@ struct RenderTextLayout {
         let underlineColor: CGColor?
 
         init(_ run: CTRun) {
-            let attributes = CTRunGetAttributes(run) as NSDictionary
+            self.init(CTRunGetAttributes(run) as NSDictionary)
+        }
+
+        init(_ attributes: NSDictionary) {
             gradient = attributes[RenderTextLayout.gradientKey] as? Int ?? -1
             isUnderlined = (attributes[kCTUnderlineStyleAttributeName as String] as? Int32 ?? 0) != 0
             func color(_ key: CFString) -> CGColor? {
